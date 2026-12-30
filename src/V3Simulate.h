@@ -645,6 +645,18 @@ private:
         // UINFO(9, "     fetch val " << *valuep << " on " << nodep);
         return valuep;
     }
+    // Value of an already visited index, with all of the bits that the source gave
+    const V3Number& fetchIndexNum(AstNodeExpr* indexp) {
+        if (const AstSel* const selp = VN_CAST(indexp, Sel)) {
+            // V3Width's narrowing would hide that an index is out of bounds
+            if (selp->indexNarrow()) return fetchConst(selp->fromp())->num();
+        }
+        return fetchConst(indexp)->num();
+    }
+    static bool indexInRange(const V3Number& index, int elements) {
+        // Also false if any X/Z
+        return index.fitsInUInt() && index.toUInt() < static_cast<uint32_t>(elements);
+    }
     AstConst* fetchConst(AstNode* nodep) {
         AstConst* const constp = fetchConstNull(nodep);
         UASSERT_OBJ(constp, nodep, "No value found for node.");
@@ -1088,8 +1100,19 @@ private:
             return;
         }
         AstConst* const valuep = newConst(nodep);
-        nodep->numberOperate(newConst(nodep)->num(), fetchConst(nodep->lhsp())->num(),
-                             fetchConst(nodep->rhsp())->num());
+        const AstSel* const selp = VN_CAST(nodep, Sel);
+        if (selp && VN_IS(selp->lsbp(), Sel) && VN_AS(selp->lsbp(), Sel)->indexNarrow()
+            && !indexInRange(fetchIndexNum(selp->lsbp()), selp->fromp()->width())) {
+            // Out of bounds (IEEE 1800-2023 11.5.1)
+            if (nodep->dtypep()->isFourstate()) {
+                valuep->num().setAllBitsX();
+            } else {
+                valuep->num().setAllBits0();
+            }
+        } else {
+            nodep->numberOperate(valuep->num(), fetchConst(nodep->lhsp())->num(),
+                                 fetchConst(nodep->rhsp())->num());
+        }
         // See #5490. 'numberOperate' on partially out of range select yields 'x' bits,
         // but in reality it would yield '0's without V3Table, so force 'x' bits to '0',
         // to ensure the result is the same with and without V3Table.
@@ -1266,14 +1289,13 @@ private:
         for (AstNodeExpr* const selp : vlstd::reverse_view(selps)) {
             if (const AstArraySel* const aselp = VN_CAST(selp, ArraySel)) {
                 AstConsArray* const consp = VN_AS(itemp, ConsArray);
-                const AstConst* const indexp = fetchConst(aselp->bitp());
-                if (!indexp->num().fitsInUInt()) return;  // X/Z, or out of bounds
-                const uint32_t index = indexp->toUInt();
+                const V3Number& indexNum = fetchIndexNum(aselp->bitp());
                 const int elements
                     = VN_AS(consp->dtypep()->skipRefp(), UnpackArrayDType)->elementsConst();
-                if (index >= static_cast<uint32_t>(elements)) {
-                    return;  // Ignore a write out of bounds (IEEE 1800-2023 7.4.6)
+                if (!indexInRange(indexNum, elements)) {
+                    return;  // Ignore a write out of bounds, or with X/Z (IEEE 1800-2023 7.4.6)
                 }
+                const uint32_t index = indexNum.toUInt();
                 itemp = consp->valuep(index);
                 if (itemp == consp->defaultp()) {  // Make a defaulted element explicit
                     itemp = itemp->cloneTree(false);
@@ -1296,8 +1318,10 @@ private:
     void handleAssignSel(AstNodeAssign* nodep, AstSel* selp, AstNodeExpr* valueFromp) {
         AstVarRef* varrefp = nullptr;
         V3Number lsb{nodep};
-        handleAssignSelRecurse(nodep, selp, varrefp /*ref*/, lsb /*ref*/, 0);
+        bool inRange = true;
+        handleAssignSelRecurse(nodep, selp, varrefp /*ref*/, lsb /*ref*/, inRange /*ref*/, 0);
         if (m_checkOnly || !optimizable()) return;
+        if (!inRange) return;  // Ignore a write out of bounds (IEEE 1800-2023 11.5.1)
         UASSERT_OBJ(varrefp, nodep,
                     "Indicated optimizable, but no variable found on RHS of select");
         AstNode* const vscp = varOrScope(varrefp);
@@ -1322,11 +1346,15 @@ private:
         assignOutValue(nodep, vscp, outconstp);
     }
     void handleAssignSelRecurse(AstNodeAssign* nodep, AstSel* selp, AstVarRef*& outVarrefpRef,
-                                V3Number& lsbRef, int depth) {
+                                V3Number& lsbRef, bool& inRangeRef, int depth) {
         // Recurse down to find final variable being set (outVarrefp), with
         // lsb to be eventually set on lsbRef
         checkNodeInfo(selp);
         iterateAndNextConstNull(selp->lsbp());  // Bit index
+        if (!m_checkOnly && optimizable()
+            && !indexInRange(fetchIndexNum(selp->lsbp()), selp->fromp()->width())) {
+            inRangeRef = false;
+        }
         if (AstVarRef* const varrefp = VN_CAST(selp->fromp(), VarRef)) {
             outVarrefpRef = varrefp;
             lsbRef = fetchConst(selp->lsbp())->num();
@@ -1334,7 +1362,8 @@ private:
         }
         if (AstSel* const subselp = VN_CAST(selp->fromp(), Sel)) {
             V3Number sublsb{nodep};
-            handleAssignSelRecurse(nodep, subselp, outVarrefpRef, sublsb /*ref*/, depth + 1);
+            handleAssignSelRecurse(nodep, subselp, outVarrefpRef, sublsb /*ref*/, inRangeRef,
+                                   depth + 1);
             if (optimizable()) {
                 lsbRef = sublsb;
                 lsbRef.opAdd(sublsb, fetchConst(selp->lsbp())->num());
@@ -1439,13 +1468,12 @@ private:
         checkNodeInfo(nodep);
         iterateChildrenConst(nodep);
         if (const AstConsArray* const consp = VN_CAST(fetchValueNull(nodep->fromp()), ConsArray)) {
-            const AstConst* const indexp = fetchConst(nodep->bitp());
+            const V3Number& indexNum = fetchIndexNum(nodep->bitp());
             const int elements
                 = VN_AS(consp->dtypep()->skipRefp(), UnpackArrayDType)->elementsConst();
             // An invalid index, out of bounds or with X/Z bits, reads the default value
             // (IEEE 1800-2023 7.4.6)
-            if (!indexp->num().fitsInUInt()
-                || indexp->toUInt() >= static_cast<uint32_t>(elements)) {
+            if (!indexInRange(indexNum, elements)) {
                 AstNodeExpr* const valuep = defaultOf(nodep->fileline(), nodep->dtypep());
                 if (!valuep) {
                     clearOptimizable(nodep, "Unsupported array element type");
@@ -1455,7 +1483,7 @@ private:
                 VL_DO_DANGLING(valuep->deleteTree(), valuep);
                 return;
             }
-            AstNodeExpr* const itemp = consp->valuep(indexp->toUInt());
+            AstNodeExpr* const itemp = consp->valuep(indexNum.toUInt());
             UASSERT_OBJ(itemp, nodep, "Array value has neither the element nor a default");
             setValue(nodep, itemp);
         } else {

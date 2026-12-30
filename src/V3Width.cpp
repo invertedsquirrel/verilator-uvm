@@ -1595,8 +1595,10 @@ class WidthVisitor final : public VNVisitor {
                 // we want the select to be truncated to fit within the
                 // maximum select range, e.g. turn Xs outside of the select
                 // into something fast which pulls from within the array.
+                const int lsbWidth = nodep->lsbp()->width();
                 widthCheckSized(nodep, "Extract Range", nodep->lsbp(), selwidthDTypep, EXTEND_EXP,
                                 false /*NOWARN*/);
+                markIndexNarrow(nodep->lsbp(), selwidth, lsbWidth);
             }
             // UINFOTREE(9, nodep, "", "seldone");
         }
@@ -1677,8 +1679,10 @@ class WidthVisitor final : public VNVisitor {
                         }
                     }
                 }
+                const int bitWidth = nodep->bitp()->width();
                 widthCheckSized(nodep, "Extract Range", nodep->bitp(), selwidthDTypep, EXTEND_EXP,
                                 false /*NOWARN*/);
+                markIndexNarrow(nodep->bitp(), selwidth, bitWidth);
             }
         }
     }
@@ -10709,6 +10713,16 @@ class WidthVisitor final : public VNVisitor {
         UINFO(4, "             _new: " << nodep);
     }
 
+    static void markIndexNarrow(AstNodeExpr* indexp, int width, int origWidth) {
+        // If widthCheckSized removed upper bits of a variable index, let V3Unknown know, as it
+        // must check all of the bits against the bounds
+        if (origWidth <= width) return;
+        if (AstSel* const selp = VN_CAST(indexp, Sel)) {
+            UASSERT_OBJ(selp->widthConst() == width && selp->fromp()->width() == origWidth, selp,
+                        "Index should have been narrowed by this select");
+            selp->indexNarrow(true);
+        }
+    }
     void fixWidthReduce(AstNodeExpr* nodep) {
         // Fix the width mismatch by adding a reduction OR operator
         // IF (A(CONSTwide)) becomes IF (A(CONSTreduced))
