@@ -131,6 +131,7 @@ private:
     bool m_checkOnly;  ///< Checking only (no simulation) mode
     bool m_scoped;  ///< Running with AstVarScopes instead of AstVars
     bool m_params;  ///< Doing parameter propagation
+    bool m_noEffects = false;  ///< Give up rather than perform a side effect ($display, $stop)
     // Checking:
     string m_whyNotOptimizable;  ///< String explaining why not optimizable or nullptr to optimize
     AstNode* m_whyNotNodep;  ///< First node not optimizable
@@ -904,6 +905,9 @@ private:
     }
     void visit(AstInitialStaticStmt* nodep) override {
         checkNodeInfo(nodep);
+        // Runs once, not on each call, so an optional constant call skips it: then a read
+        // before a write in the call has no value, and the call is not evaluated
+        if (m_noEffects) return;
         iterateChildrenConst(nodep);
     }
     void visit(AstInitialStatic* nodep) override {
@@ -1757,6 +1761,10 @@ private:
 
     void visit(AstStop* nodep) override {
         if (jumpingOver()) return;
+        if (m_noEffects) {
+            clearOptimizable(nodep, "$stop executed during optional constant function call");
+            return;
+        }
         if (m_params) {  // This message seems better than an obscure $stop
             // The spec says $stop is just ignored, it seems evil to ignore assertions
             clearOptimizable(
@@ -1851,8 +1859,11 @@ private:
         if (!m_checkOnly) {
             // Clear output variable
             initVar(funcp->fvarp());
-            // Clear other automatic variables
+            // Clear other automatic variables. Not for an optional constant call: there a
+            // read before any write in the call gives up, as the variable might be static
+            // and hold a value from an earlier call.
             funcp->foreach([this](AstVar* varp) {
+                if (m_noEffects && !varp->isIO()) return;
                 if (varp->lifetime().isAutomatic() && (!varp->isIO() || varp->isFuncReturn()))
                     initVar(varp);
             });
@@ -1966,6 +1977,10 @@ private:
         if (!optimizable()) return;  // Accelerate
         // We ignore isPredictOptimizable as $display is often in constant
         // functions and we want them to work if used with parameters
+        if (m_noEffects) {
+            clearOptimizable(nodep, "Display executed during optional constant function call");
+            return;
+        }
         checkNodeInfo(nodep, /*display:*/ true);
         iterateChildrenConst(nodep);
         if (m_params) {
@@ -2062,6 +2077,13 @@ public:
     }
     void mainParamEmulate(AstNode* nodep) {
         setMode(false /*scoped*/, false /*checking*/, true /*params*/);
+        mainGuts(nodep);
+    }
+    // As mainParamEmulate, for a function call that need not be constant: not optimizable if
+    // it would execute a $display or $stop, instead of reporting it
+    void mainConstCallEmulate(AstNode* nodep) {
+        setMode(false /*scoped*/, false /*checking*/, true /*params*/);
+        m_noEffects = true;
         mainGuts(nodep);
     }
     ~SimulateVisitor() override {
