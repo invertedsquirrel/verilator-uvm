@@ -4384,6 +4384,20 @@ public:
             // Setup task refs are NOT added to setupAllTaskp here -- done in phase 2
             AstTask* const prepareArraysTaskp = createPrepareConstrainedArraysTask(nodep);
             nodep->foreachMember([&](AstClass* const classp, AstConstraint* const constrp) {
+                // An inherited constraint may reach here before its own class was
+                // visited (derived class first), with its size() calls still
+                // unlowered; they would then be emitted as the arrays' current sizes.
+                // Lower them now, in the owning class, as visit(AstCMethodHard) would.
+                if (!constrp->user2p()) {
+                    std::vector<AstCMethodHard*> sizeCalls;
+                    constrp->foreach([&](AstCMethodHard* const methodp) {
+                        if (methodp->method() == VCMethod::ASSOC_SIZE
+                            || methodp->method() == VCMethod::DYN_SIZE)
+                            sizeCalls.push_back(methodp);
+                    });
+                    for (AstCMethodHard* const methodp : sizeCalls)
+                        lowerConstraintMethod(classp, constrp, methodp);
+                }
                 AstTask* taskp = VN_AS(constrp->user2p(), Task);
                 if (!taskp) {
                     taskp = newSetupConstraintTask(classp, constrp->name());
