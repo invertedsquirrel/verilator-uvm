@@ -75,22 +75,24 @@ for mode, at, npass in runs:
 # 4 randomize calls through the diversity pin rounds, alone, from a fixed seed. A round
 # the solver leaves unsettled keeps the base solution, so every call still passes; the
 # count of check-sat-assuming rounds shows where each call's rounds stopped.
+# Which conflicting pin a round drops is random, so a call that stops early changes the
+# rounds of the calls after it.
 # Status 1 answers the check-sat sent when the session opens; statuses 2 and 3 are the
 # soft relaxation and the base check-sat of call 1. To re-derive a TAMPER_AT, log the
 # untampered +MODE=pins conversation and count the replies its mode counts.
 pin_runs = [
-    # Untampered: calls 1 to 4 settle after 4, 7, 5 and 4 rounds
-    (None, 0, 20),
+    # Untampered: calls 1 to 4 settle after 4, 3, 3 and 2 rounds
+    (None, 0, 12),
     # Status 4: the first pin round of call 1, answered unknown
-    ('unknown_once', 4, 17),
+    ('unknown_once', 4, 19),
     # Unsat-assumptions reply 1: the first pin round of call 1, an error leaving no core
-    ('err_assume', 1, 17),
+    ('err_assume', 1, 19),
     # Unsat-assumptions reply 1: the first pin round of call 1, naming only literals out of
     # range
-    ('oor_assume', 1, 17),
-    # Unsat-assumptions reply 1 on: every pin round names the already dropped __Va0, so each
-    # call runs out its 8 rounds, one per pin plus one
-    ('stale_assume', 1, 32),
+    ('oor_assume', 1, 19),
+    # Unsat-assumptions reply 1 on: every pin round names __Va0. The first round drops it, and
+    # the second names only that dropped literal, which ends each call after 2 rounds
+    ('stale_assume', 1, 8),
 ]
 
 for mode, at, nrounds in pin_runs:
