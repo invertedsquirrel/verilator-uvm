@@ -19,6 +19,9 @@ The branch only moves forward (`git pull` is always a fast-forward). Dated tags
 `fix/<name>` with its regression test, for upstream pull requests; when a fix is
 merged upstream it is dropped from this list at the next rebase.
 
+`fix/*` branches are rebased (force-pushed) onto each new upstream base; build
+from `uvm-stable` or a tag.
+
 ## Build
 
 ```
