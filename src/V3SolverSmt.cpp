@@ -185,6 +185,9 @@ class ConstraintExprVisitor final : public VNVisitor {
     // visit(AstConstraintExpr*), the only visit reaching a variable reference: the other
     // constraint items either move their expressions into one or never iterate them.
     std::set<std::string>* m_constraintVarsp = nullptr;
+    // Likewise, solver variables that are arguments of functions called by the constraint
+    std::set<std::string> m_constraintFuncArgs;
+    std::set<std::string>* m_constraintFuncArgsp = nullptr;  // Set to record into, if any
 
     class NestedAccessPath final {
         AstMemberRef* m_topNestedArrayMemberRefp
@@ -355,7 +358,7 @@ class ConstraintExprVisitor final : public VNVisitor {
     }
 
     // Build full path for a MemberRef chain (e.g., "obj.l2.l3.l4")
-    std::string buildMemberPath(const AstMemberRef* const memberRefp) {
+    static std::string buildMemberPath(const AstMemberRef* const memberRefp) {
         const AstNode* fromp = memberRefp->fromp();
         if (const AstVarRef* const refp = VN_CAST(fromp, VarRef)) {
             // Base case: reached root VarRef
@@ -414,7 +417,13 @@ class ConstraintExprVisitor final : public VNVisitor {
         if (const AstVarRef* const refp = VN_CAST(nodep, VarRef)) {
             return new AstConst{fl, AstConst::String{}, refp->name()};
         }
-        if (VN_IS(nodep, MemberRef)) {
+        if (const AstMemberRef* const memberRefp = VN_CAST(nodep, MemberRef)) {
+            const AstNodeExpr* basep = memberRefp;
+            while (const AstMemberRef* const refp = VN_CAST(basep, MemberRef))
+                basep = refp->fromp();
+            if (VN_IS(basep, VarRef)) {  // E.g. "obj.l2"
+                return new AstConst{fl, AstConst::String{}, buildMemberPath(memberRefp)};
+            }
             nodep->v3warn(CONSTRAINTIGN,
                           "Unsupported: Solve..before with nested array element access in "
                           "global constraint, statement has no effect");
@@ -700,9 +709,17 @@ class ConstraintExprVisitor final : public VNVisitor {
     // Extract return expression from a simple function body, or nullptr if too complex.
     // Uses foreach to walk all assigns regardless of body organization (JumpBlock nesting etc.).
     // Takes the last assignment to the return variable -- the first is the initializer.
-    AstNodeExpr* extractReturnExpr(AstFunc* funcp) {
+    // Returns nullptr also if the expression would change meaning outside of the function.
+    static AstNodeExpr* extractReturnExpr(AstFunc* funcp, bool otherObject) {
         AstVar* const retVarp = funcp->fvarp();
         if (!retVarp) return nullptr;
+        // The value might depend on which statements execute
+        if (funcp->exists([](const AstNodeStmt* stmtp) {
+                return VN_IS(stmtp, If) || VN_IS(stmtp, Case) || VN_IS(stmtp, Loop)
+                       || VN_IS(stmtp, Foreach);
+            })) {
+            return nullptr;
+        }
         AstNodeExpr* retExprp = nullptr;
         int assignCount = 0;
         funcp->foreach([&](AstAssign* assignp) {
@@ -713,7 +730,61 @@ class ConstraintExprVisitor final : public VNVisitor {
         });
         // Simple function: initializer + return (2) or just return (1)
         if (assignCount > 2 || !retExprp) return nullptr;
-        return retExprp;
+        const bool escapes = retExprp->exists([&](const AstVarRef* refp) {
+            const AstVar* const varp = refp->varp();
+            // Local variables don't exist outside of the function
+            if (varp->isFuncLocal()) return varp == retVarp || !varp->isIO();
+            // Members would be taken from the object being randomized
+            return otherObject && varp->isClassMember() && !varp->lifetime().isStatic();
+        });
+        return escapes ? nullptr : retExprp;
+    }
+
+    // Register the random variables in the arguments of a function with the solver, and record
+    // their names, so that they are solved before the constraint that calls the function
+    void registerFuncArgs(AstNodeFTaskRef* nodep) {
+        std::vector<AstNodeExpr*> argRefps;
+        for (AstArg* argp = nodep->argsp(); argp; argp = VN_AS(argp->nextp(), Arg)) {
+            argp->foreach([&](AstNodeVarRef* refp) {
+                // Find whole path to the member
+                AstNodeExpr* topp = refp;
+                while (true) {
+                    AstNode* const backp = topp->backp();
+                    if (AstMemberRef* const memberp = VN_CAST(backp, MemberRef)) {
+                        if (memberp->fromp() != topp) break;
+                        topp = memberp;
+                    } else if (AstStructSel* const selp = VN_CAST(backp, StructSel)) {
+                        if (selp->fromp() != topp) break;
+                        topp = selp;
+                    } else {
+                        break;
+                    }
+                }
+                if (topp->user1() || (topp == refp && refp->varp()->rand().isRandomizable())) {
+                    argRefps.push_back(topp);
+                }
+            });
+        }
+        std::set<std::string> vars;
+        for (AstNodeExpr* const argRefp : argRefps) {
+            // Only the side effects of lowering the reference are needed
+            AstNodeExpr* const clonep = argRefp->cloneTreePure(false);
+            AstNode* origp = argRefp;
+            for (AstNode* p = clonep; p; p = p->op1p(), origp = origp->op1p()) {
+                p->user1(origp->user1());
+            }
+            clonep->user1(true);
+            AstNot* const holderp = new AstNot{argRefp->fileline(), clonep};
+            {
+                VL_RESTORER(m_conditionp);
+                VL_RESTORER(m_constraintVarsp);
+                m_constraintVarsp = &vars;
+                iterateChildren(holderp);
+            }
+            VL_DO_DANGLING(pushDeletep(holderp), holderp);
+        }
+        UASSERT_OBJ(m_constraintFuncArgsp, nodep, "Function outside a constraint expression");
+        m_constraintFuncArgsp->insert(vars.begin(), vars.end());
     }
 
     // Bottom-up user1 propagation on inlined expression tree
@@ -724,6 +795,12 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
         if (VN_IS(nodep, Const)) {
             nodep->user1(false);
+            return;
+        }
+        if (VN_IS(nodep, NodeFTaskRef)) {
+            // Arguments are under AstArg. When random, visit(AstNodeFTaskRef*) handles them
+            nodep->user1(nodep->exists(
+                [](const AstNodeVarRef* refp) { return refp->varp()->rand().isRandomizable(); }));
             return;
         }
         int anyChild = false;  // Used as bool
@@ -846,6 +923,11 @@ class ConstraintExprVisitor final : public VNVisitor {
     void setRandMode(AstVar* const varp, AstMemberRef* const memberRefp,
                      const std::string& smtName, const RandomizeMode& randMode,
                      AstBegin* const initp) {
+        if (randMode.perElement) {
+            varp->v3warn(E_UNSUPPORTED, "Unsupported: 'rand_mode()' on unpacked array element, "
+                                        "with array used in global constraint");
+            return;
+        }
         // A static's rand_mode is held by its class, a member's by its object
         AstNodeExpr* randModeArrayp = newStaticRandModeRefp(varp);
         if (!randModeArrayp) {
@@ -1111,7 +1193,7 @@ class ConstraintExprVisitor final : public VNVisitor {
         const bool foreignMode = (isGlobalConstrained && memberRefp) || foreignStatic;
         if (randMode.usesMode && !foreignMode) {
             methodp->addPinsp(
-                new AstConst{varp->fileline(), AstConst::Unsized64{}, randMode.index});
+                new AstConst{varp->fileline(), AstConst::Unsized64{}, randMode.writeVarIndex()});
         }
         // A foreignMode variable with rand_mode is always registered (keeps it in the
         // solver for constraint evaluation), with its disabled state toggled so the
@@ -1144,7 +1226,8 @@ class ConstraintExprVisitor final : public VNVisitor {
         // from reformatting the SMT variable name into a hex literal
         AstNodeExpr* exprp = new AstSFormatF{
             nodep->fileline(), m_nestedAccessp ? nodep->name() : smtName, false, nullptr};
-        if (!randMode.usesMode) {
+        // With a mode for each element, VlRandomizer asserts the values of the disabled ones
+        if (!randMode.usesMode || randMode.perElement) {
             // Global constraints keep nodep alive for write_var processing
             if (!isGlobalConstrained) VL_DO_DANGLING(pushDeletep(nodep), nodep);
             return exprp;
@@ -2460,7 +2543,7 @@ class ConstraintExprVisitor final : public VNVisitor {
                     const RandomizeMode randMode = {.asUQuad = varp->user1()};
                     if (randMode.usesMode) {
                         writeVarCallp->addPinsp(
-                            new AstConst{fl, AstConst::Unsized64{}, randMode.index});
+                            new AstConst{fl, AstConst::Unsized64{}, randMode.writeVarIndex()});
                     }
                     writeVarCallp->dtypeSetVoid();
                     initp->addStmtsp(new AstStmtExpr{fl, writeVarCallp});
@@ -2527,9 +2610,11 @@ class ConstraintExprVisitor final : public VNVisitor {
         // Outside a fold this constraint is emitted here with only its own names: those it
         // records, plus the folded names when it replaces an if (see visit(AstConstraintIf*))
         std::set<std::string> vars;
+        std::set<std::string> funcArgs;
         if (!m_wantSingle) {
             if (nodep == m_foldTakerp) {
                 vars.swap(m_constraintVars);
+                funcArgs.swap(m_constraintFuncArgs);
                 m_foldTakerp = nullptr;
             }
             UASSERT_OBJ(m_constraintVars.empty(), nodep,
@@ -2537,6 +2622,8 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
         VL_RESTORER(m_constraintVarsp);
         m_constraintVarsp = m_wantSingle ? &m_constraintVars : &vars;
+        VL_RESTORER(m_constraintFuncArgsp);
+        m_constraintFuncArgsp = m_wantSingle ? &m_constraintFuncArgs : &funcArgs;
         if (nodep->isDisableSoft()) {
             nodep->replaceWith(buildDisableSoftCallStmt(nodep));
             VL_DO_DANGLING(nodep->deleteTree(), nodep);
@@ -2596,7 +2683,20 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
         callp->addPinsp(
             new AstCExpr{nodep->fileline(), AstCExpr::Pure{}, "\"" + prettyText + "\""});
-        nodep->replaceWith(callp->makeStmt());
+        AstNodeStmt* stmtp = callp->makeStmt();
+        if (!funcArgs.empty()) {
+            // Applies once the arguments of the functions are solved
+            FileLine* const fl = nodep->fileline();
+            AstCMethodHard* const readyp = new AstCMethodHard{
+                fl,
+                new AstVarRef{fl, VN_AS(m_genp->user2p(), NodeModule), m_genp, VAccess::READWRITE},
+                VCMethod::RANDOMIZER_FUNC_CONSTRAINT};
+            readyp->dtypeSetBit();
+            readyp->addPinsp(new AstCExpr{fl, AstCExpr::Pure{}, constraintVarsList(funcArgs)});
+            readyp->addPinsp(new AstCExpr{fl, AstCExpr::Pure{}, constraintVarsList(vars)});
+            stmtp = new AstIf{fl, readyp, stmtp};
+        }
+        nodep->replaceWith(stmtp);
         VL_DO_DANGLING(nodep->deleteTree(), nodep);
     }
     void visit(AstDynArraySel* nodep) override { visitElementSel(nodep); }
@@ -2848,7 +2948,7 @@ class ConstraintExprVisitor final : public VNVisitor {
                 const RandomizeMode randMode = {.asUQuad = arrVarp->user1()};
                 if (randMode.usesMode) {
                     writeVarCallp->addPinsp(
-                        new AstConst{fl, AstConst::Unsized64{}, randMode.index});
+                        new AstConst{fl, AstConst::Unsized64{}, randMode.writeVarIndex()});
                 }
                 writeVarCallp->dtypeSetVoid();
                 AstBegin* initp = m_inlineInitBlockp;
@@ -2918,12 +3018,14 @@ class ConstraintExprVisitor final : public VNVisitor {
             return;
         }
 
-        AstNodeExpr* const retExprp = extractReturnExpr(funcp);
+        const AstMethodCall* const methodp = VN_CAST(nodep, MethodCall);
+        const bool otherObject = methodp && !VN_IS(methodp->fromp(), ThisRef);
+        AstNodeExpr* const retExprp = extractReturnExpr(funcp, otherObject);
         if (!retExprp) {
-            nodep->v3warn(CONSTRAINTIGN,
-                          "Unsupported: complex function in constraint, treating as state");
+            // Evaluate the function at runtime, after solving its arguments
+            registerFuncArgs(nodep);
             nodep->user1(false);
-            if (editFormat(nodep)) return;
+            editFormat(nodep);
             return;
         }
 
@@ -3507,8 +3609,9 @@ class SolverSmtLowering final : public V3SolverLowering {
 
     // The rand_mode bit of varp: static class var, owner object's array via the
     // member select, or this object's array.
+    // If the variable has a mode for each element, elementp is the element read.
     AstNodeExpr* newModeBitRead(AstVar* varp, const AstMemberRef* memberRefp, AstVar* randModeVarp,
-                                FileLine* fl) {
+                                FileLine* fl, const AstNodeExpr* elementp = nullptr) {
         AstNodeExpr* arrayp = nullptr;
         if (varp->lifetime().isStatic()) {
             AstClass* const ownerp = VN_CAST(varp->user2p(), Class);
@@ -3527,7 +3630,8 @@ class SolverSmtLowering final : public V3SolverLowering {
                                    VAccess::READ};
         }
         const RandomizeMode rmode = {.asUQuad = varp->user1()};
-        AstDynArraySel* const atp = new AstDynArraySel{fl, arrayp, new AstConst{fl, rmode.index}};
+        AstDynArraySel* const atp
+            = new AstDynArraySel{fl, arrayp, RandModeVars::newModeIndex(fl, rmode, elementp)};
         atp->dtypeSetUInt32();
         return atp;
     }
@@ -3535,29 +3639,32 @@ class SolverSmtLowering final : public V3SolverLowering {
     // The rand_mode bit of one variable access, or a constant when it has none.
     // A non-rand value can never be re-drawn; a non-rand owner level is skipped.
     AstNodeExpr* newVarGate(AstVar* varp, const AstMemberRef* memberRefp, bool ownerLevel,
-                            AstVar* randModeVarp, FileLine* fl) {
+                            AstVar* randModeVarp, FileLine* fl,
+                            const AstNodeExpr* elementp = nullptr) {
         if (!varp->rand().isRandomizable()) {
             return new AstConst{fl, AstConst::BitTrue{}, ownerLevel};
         }
         const RandomizeMode rmode = {.asUQuad = varp->user1()};
         if (!rmode.usesMode) return new AstConst{fl, AstConst::BitTrue{}};
-        return newModeBitRead(varp, memberRefp, randModeVarp, fl);
+        return newModeBitRead(varp, memberRefp, randModeVarp, fl, elementp);
     }
 
     // Change bit of one variable access, ANDed level by level down the
     // member-select owner path.
     AstNodeExpr* newAccessGate(const AstNode* nodep, bool ownerLevel, AstVar* randModeVarp,
-                               FileLine* fl) {
+                               FileLine* fl, const AstNodeExpr* elementp = nullptr) {
         if (const AstMemberRef* const memberRefp = VN_CAST(nodep, MemberRef)) {
             return newGateAnd(
-                fl, newVarGate(memberRefp->varp(), memberRefp, ownerLevel, randModeVarp, fl),
+                fl,
+                newVarGate(memberRefp->varp(), memberRefp, ownerLevel, randModeVarp, fl, elementp),
                 newAccessGate(memberRefp->fromp(), true, randModeVarp, fl));
         }
         if (const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef)) {
-            return newVarGate(refp->varp(), nullptr, ownerLevel, randModeVarp, fl);
+            return newVarGate(refp->varp(), nullptr, ownerLevel, randModeVarp, fl, elementp);
         }
         if (const AstNodeSel* const selp = VN_CAST(nodep, NodeSel)) {
-            return newAccessGate(selp->fromp(), true, randModeVarp, fl);
+            if (!elementp && VN_IS(selp, ArraySel)) elementp = selp;
+            return newAccessGate(selp->fromp(), true, randModeVarp, fl, elementp);
         }
         if (distBoundRefsModeVar(nodep)) {
             nodep->v3warn(E_UNSUPPORTED,
@@ -3922,7 +4029,7 @@ class SolverSmtLowering final : public V3SolverLowering {
         methodp->addPinsp(new AstConst{fl, AstConst::Unsized64{}, unpackedDims});
         const RandomizeMode rmode = {.asUQuad = arrVarp->user1()};
         if (rmode.usesMode) {
-            methodp->addPinsp(new AstConst{fl, AstConst::Unsized64{}, rmode.index});
+            methodp->addPinsp(new AstConst{fl, AstConst::Unsized64{}, rmode.writeVarIndex()});
         }
 
         randomizep->addStmtsp(methodp->makeStmt());
@@ -4007,6 +4114,56 @@ class SolverSmtLowering final : public V3SolverLowering {
                                  VAccess::READWRITE});
         callp->add(".next(__Vm_rng)");
         return callp;
+    }
+
+    // Call of a VlRandomizer method
+    static AstCExpr* newGenCallp(AstVar* const genp, const std::string& call) {
+        AstCExpr* const callp = new AstCExpr{genp->fileline()};
+        callp->dtypeSetBit();
+        callp->add(new AstVarRef{genp->fileline(), VN_CAST(genp->user2p(), NodeModule), genp,
+                                 VAccess::READWRITE});
+        callp->add("." + call);
+        return callp;
+    }
+    static AstNodeStmt* newGenCallStmtp(AstVar* const genp, const std::string& call) {
+        AstCExpr* const callp = newGenCallp(genp, call);
+        callp->dtypeSetVoid();
+        return callp->makeStmt();
+    }
+    // True if constraints might call functions that must see solved arguments. These need
+    // repeated setup and solve, see VlRandomizer::solve_func_args
+    static bool mayCallFunc(AstNode* const itemsp) {
+        bool result = false;
+        for (AstNode* itemp = itemsp; itemp && !result; itemp = itemp->nextp()) {
+            result = itemp->exists([](const AstNode* subp) {
+                const AstNodeFTaskRef* const refp = VN_CAST(subp, NodeFTaskRef);
+                return refp && refp->argsp();
+            });
+        }
+        return result;
+    }
+    static bool mayCallFunc(AstClass* const classp) {
+        bool result = false;
+        classp->foreachMember([&](AstClass* const, AstConstraint* const constrp) {
+            result |= mayCallFunc(constrp->itemsp());  // If not lowered yet
+            if (const AstTask* const taskp = VN_CAST(constrp->user2p(), Task)) {
+                result |= taskp->exists([](const AstCMethodHard* methodp) {
+                    return methodp->method() == VCMethod::RANDOMIZER_FUNC_CONSTRAINT;
+                });
+            }
+        });
+        return result;
+    }
+    // Solve function arguments, each time repeating the given setup
+    void addFuncArgsSolve(AstFunc* const randomizep, AstVar* const genp,
+                          AstNodeStmt* const setupStmtsp) {
+        FileLine* const fl = randomizep->fileline();
+        AstLoop* const loopp = new AstLoop{fl};
+        loopp->addStmtsp(
+            new AstLoopTest{fl, loopp, newGenCallp(genp, "solve_func_args(__Vm_rng)")});
+        loopp->addStmtsp(implementConstraintsClear(fl, genp));
+        loopp->addStmtsp(setupStmtsp);
+        randomizep->addStmtsp(loopp);
     }
 
     AstVar* addSolvep(AstFunc* const randomizep, AstVar* const genp, const char* const namep) {
@@ -4199,6 +4356,10 @@ public:
                 }
             }
             randomizep->addStmtsp(implementConstraintsClear(fl, genp));
+            const bool orderFuncs = mayCallFunc(nodep);
+            if (orderFuncs) {
+                randomizep->addStmtsp(newGenCallStmtp(genp, "start_func_phases()"));
+            }
 
             const auto sizeArraysIt = m_sizeConstrainedArrays.find(nodep);
             if (sizeArraysIt != m_sizeConstrainedArrays.end()) {
@@ -4221,6 +4382,10 @@ public:
             }
             AstTaskRef* const setupTaskRefp = new AstTaskRef{fl, setupAllTaskp};
             randomizep->addStmtsp(setupTaskRefp->makeStmt());
+            if (orderFuncs) {
+                addFuncArgsSolve(randomizep, genp,
+                                 (new AstTaskRef{fl, setupAllTaskp})->makeStmt());
+            }
 
             if (!sizeArrayVars.empty()) {
                 AstNodeStmt* resizeStmtsp = nullptr;
@@ -4230,8 +4395,19 @@ public:
                 }
                 AstVar* const sizeOkVarp
                     = addSizeSolvep(randomizep, genp, randModeVarp, sizeArrayVars, resizeStmtsp);
+                if (orderFuncs) {
+                    randomizep->addStmtsp(newGenCallStmtp(genp, "start_func_phases()"));
+                }
                 addConstraintRebuild(randomizep, genp, genp, sizeArrayVars,
                                      (new AstTaskRef{fl, setupAllTaskp})->makeStmt());
+                if (orderFuncs) {
+                    AstNodeStmt* const setupStmtsp
+                        = (new AstTaskRef{fl, setupAllTaskp})->makeStmt();
+                    for (AstVar* const arrVarp : sizeArrayVars) {
+                        setupStmtsp->addNext(newPinSizeVariable(fl, arrVarp, genp));
+                    }
+                    addFuncArgsSolve(randomizep, genp, setupStmtsp);
+                }
                 AstVar* const finalOkVarp = addSolvep(randomizep, genp, "__Vfinal_ok");
                 beginValp = new AstAnd{fl, new AstVarRef{fl, sizeOkVarp, VAccess::READ},
                                        new AstVarRef{fl, finalOkVarp, VAccess::READ}};
@@ -4286,22 +4462,59 @@ public:
             AstFunc* const mainRandomizep
                 = VN_CAST(m_memberMap.findMember(classp, "randomize"), Func);
             if (mainRandomizep) copyVariableRegistrations(mainRandomizep, randomizeFuncp);
-            randomizeFuncp->addStmtsp(
-                implementConstraintsClear(randomizeFuncp->fileline(), classGenp));
         }
 
         randomizeFuncp->addDeclsp(localGenp);
+
+        // With functions in constraints, the setup repeats for each solve of their arguments
+        const bool orderFuncs = mayCallFunc(capturedTreep) || (classGenp && mayCallFunc(classp));
+        AstLoop* setupLoopp = nullptr;
+        const auto startSetup = [&]() {
+            if (!orderFuncs) return;
+            FileLine* const sfl = nodep->fileline();
+            randomizeFuncp->addStmtsp(newGenCallStmtp(localGenp, "start_func_phases()"));
+            setupLoopp = new AstLoop{sfl};
+            randomizeFuncp->addStmtsp(setupLoopp);
+            if (classGenp) {
+                AstCExpr* const copyp = newGenCallp(classGenp, "copy_func_phases(");
+                copyp->dtypeSetVoid();
+                copyp->add(new AstVarRef{sfl, localGenp, VAccess::READ});
+                copyp->add(")");
+                setupLoopp->addStmtsp(copyp->makeStmt());
+            } else {
+                setupLoopp->addStmtsp(implementConstraintsClear(sfl, localGenp));
+            }
+        };
+        const auto addSetupStmtsp = [&](AstNodeStmt* const stmtp) {
+            if (setupLoopp) {
+                setupLoopp->addStmtsp(stmtp);
+            } else {
+                randomizeFuncp->addStmtsp(stmtp);
+            }
+        };
+        const auto endSetup = [&]() {
+            if (!orderFuncs) return;
+            setupLoopp->addStmtsp(
+                new AstLoopTest{nodep->fileline(), setupLoopp,
+                                newGenCallp(localGenp, "solve_func_args(__Vm_rng)")});
+            setupLoopp = nullptr;
+        };
+        startSetup();
+        if (classGenp) {
+            addSetupStmtsp(implementConstraintsClear(randomizeFuncp->fileline(), classGenp));
+        }
 
         // Copy (derive) class constraints if present
         if (classGenp) {
             AstTask* const constrSetupFuncp
                 = SmtUtil::getCreateConstraintSetupFunc(classp, m_memberMap);
             AstTaskRef* const callp = new AstTaskRef{nodep->fileline(), constrSetupFuncp};
-            randomizeFuncp->addStmtsp(callp->makeStmt());
-            randomizeFuncp->addStmtsp(new AstAssign{
+            addSetupStmtsp(callp->makeStmt());
+            addSetupStmtsp(new AstAssign{
                 nodep->fileline(), new AstVarRef{nodep->fileline(), localGenp, VAccess::WRITE},
                 new AstVarRef{nodep->fileline(), VN_AS(classGenp->user2p(), NodeModule), classGenp,
                               VAccess::READ}});
+            if (orderFuncs) addSetupStmtsp(newGenCallStmtp(classGenp, "end_func_phases()"));
         }
 
         // Set rand mode if present (not needed if classGenp exists and was copied)
@@ -4317,7 +4530,8 @@ public:
         AstBegin* const holderp = SmtUtil::newItemsHolderp(nodep->fileline(), capturedTreep);
         AstBegin* const setupBlockp
             = new AstBegin{nodep->fileline(), "__Vsetup_constraints", holderp, true};
-        randomizeFuncp->addStmtsp(setupBlockp);
+        addSetupStmtsp(setupBlockp);
+        endSetup();
 
         // Pre-scan captured tree for .size on dynamic/assoc arrays and replace
         // with size variables, using shared createOrGetSizeVar helper.
@@ -4447,19 +4661,20 @@ public:
             // resized arrays: the class's own constraints (re-copied from a freshly
             // re-run class setup, if any), and this with-block's own constraints
             // (re-lowered from the pristine clone snapshotted above).
+            startSetup();
             {
                 AstCMethodHard* const clearp
                     = new AstCMethodHard{fl, new AstVarRef{fl, localGenp, VAccess::READWRITE},
                                          VCMethod::RANDOMIZER_CLEARCONSTRAINTS};
                 clearp->dtypeSetVoid();
-                randomizeFuncp->addStmtsp(clearp->makeStmt());
+                addSetupStmtsp(clearp->makeStmt());
             }
             if (classGenp) {
-                randomizeFuncp->addStmtsp(implementConstraintsClear(fl, classGenp));
+                addSetupStmtsp(implementConstraintsClear(fl, classGenp));
                 AstTask* const constrSetupFuncp2
                     = SmtUtil::getCreateConstraintSetupFunc(classp, m_memberMap);
-                randomizeFuncp->addStmtsp((new AstTaskRef{fl, constrSetupFuncp2})->makeStmt());
-                randomizeFuncp->addStmtsp(
+                addSetupStmtsp((new AstTaskRef{fl, constrSetupFuncp2})->makeStmt());
+                addSetupStmtsp(
                     new AstAssign{fl, new AstVarRef{fl, localGenp, VAccess::WRITE},
                                   new AstVarRef{fl, VN_AS(classGenp->user2p(), NodeModule),
                                                 classGenp, VAccess::READ}});
@@ -4496,7 +4711,7 @@ public:
                         fl, AstCExpr::Pure{}, "\"" + sizeVarp->name() + "\"", sizeVarp->width()};
                     sizeMethodp->addPinsp(sizeNamep);
                     sizeMethodp->addPinsp(new AstConst{fl, AstConst::Unsized64{}, 0});
-                    randomizeFuncp->addStmtsp(sizeMethodp->makeStmt());
+                    addSetupStmtsp(sizeMethodp->makeStmt());
                 }
 
                 if (isDynArrOfClassTypeRecurse(arrVarp->dtypep())) {
@@ -4533,13 +4748,13 @@ public:
                 methodp->addPinsp(varnamep);
                 methodp->addPinsp(new AstConst{fl, AstConst::Unsized64{}, dimension});
 
-                randomizeFuncp->addStmtsp(methodp->makeStmt());
+                addSetupStmtsp(methodp->makeStmt());
             }
 
             expandUniqueElementList(capturedClonep->declsp());
             AstBegin* const elementSetupBlockp
                 = new AstBegin{fl, "__Vsetup_constraints", capturedClonep, true};
-            randomizeFuncp->addStmtsp(elementSetupBlockp);
+            addSetupStmtsp(elementSetupBlockp);
             ConstraintExprVisitor{classp,
                                   m_memberMap,
                                   capturedClonep->declsp(),
@@ -4554,8 +4769,10 @@ public:
 
             // Pin the sizes so the final solve can't move them
             for (AstVar* const arrVarp : allSizeArrays) {
-                randomizeFuncp->addStmtsp(newPinSizeVariable(fl, arrVarp, localGenp));
+                addSetupStmtsp(newPinSizeVariable(fl, arrVarp, localGenp));
             }
+
+            endSetup();
 
             // Final solve: element values with sizes pinned
             AstVar* const finalOkVarp = addSolvep(randomizeFuncp, localGenp, "__Vfinal_ok");
@@ -4591,7 +4808,18 @@ public:
             implementConstraintsClearAll(randomizeFuncp->fileline(), stdrandp));
         AstBegin* const holderp = SmtUtil::newItemsHolderp(fl, capturedTreep);
         AstBegin* const setupBlockp = new AstBegin{fl, "__Vsetup_constraints", holderp, true};
-        randomizeFuncp->addStmtsp(setupBlockp);
+        if (mayCallFunc(holderp)) {
+            // The setup repeats for each solve of the function arguments
+            randomizeFuncp->addStmtsp(newGenCallStmtp(stdrandp, "start_func_phases()"));
+            AstLoop* const loopp = new AstLoop{fl};
+            loopp->addStmtsp(implementConstraintsClear(fl, stdrandp));
+            loopp->addStmtsp(setupBlockp);
+            loopp->addStmtsp(
+                new AstLoopTest{fl, loopp, newGenCallp(stdrandp, "solve_func_args()")});
+            randomizeFuncp->addStmtsp(loopp);
+        } else {
+            randomizeFuncp->addStmtsp(setupBlockp);
+        }
         {
             expandUniqueElementList(holderp->declsp());
             ConstraintExprVisitor{

@@ -74,6 +74,9 @@ private:
     const std::uint32_t m_randModeIdx;  // rand_mode index
 
 public:
+    // Set in randModeIdx if each array element has a rand_mode, starting at the index
+    static constexpr std::uint32_t RANDMODE_PER_ELEM = 1U << 31;
+
     VlRandomVar(const std::string& name, int width, void* datap, int dimension,
                 std::uint32_t randModeIdx)
         : m_name{name}
@@ -88,6 +91,10 @@ public:
     virtual void* datap(int /*idx*/) const { return m_datap; }
     std::uint32_t randModeIdx() const { return m_randModeIdx; }
     bool randModeIdxNone() const { return randModeIdx() == std::numeric_limits<unsigned>::max(); }
+    bool randModePerElem() const {
+        return !randModeIdxNone() && (randModeIdx() & RANDMODE_PER_ELEM);
+    }
+    std::uint32_t randModeElemIdx(int j) const { return (randModeIdx() & ~RANDMODE_PER_ELEM) + j; }
     void set(const std::string& idx, const std::string& val) const;
     virtual void emitGetValue(std::ostream& s) const;
     virtual void emitExtract(std::ostream& s, int i) const;
@@ -97,9 +104,11 @@ public:
     // to query/re-assert one whole element's value, not a single bit.
     virtual void emitElement(std::ostream& s, int j) const;
     // Emit the current runtime value as an SMT bit-vector literal (#b...).
-    // Used by randomize(null) to pin a var to its existing value.
-    virtual void emitConcreteValue(std::ostream& s) const;
+    // Used by randomize(null) to pin a var to its existing value, and to pin
+    // array element j with rand_mode off.
+    virtual void emitConcreteValue(std::ostream& s, int j = 0) const;
     virtual int totalWidth() const;
+    int elements() const { return totalWidth() / width(); }
     mutable std::shared_ptr<const ArrayInfoMap> m_arrVarsRefp;
     void setArrayInfo(const std::shared_ptr<const ArrayInfoMap>& arrVarsRefp) const {
         m_arrVarsRefp = arrVarsRefp;
@@ -291,8 +300,26 @@ class VlRandomizer VL_NOT_FINAL {
     std::vector<std::pair<std::string, std::string>>
         m_solveBefore;  // Solve-before ordering pairs (beforeVar, afterVar)
     bool m_checkOnly = false;  // Set for randomize(null)
+    // Random variables used as function arguments are solved before the constraints using the
+    // function, which is then called with the solved values (IEEE 1800-2023 18.5.11)
+    struct FuncPhases final {
+        using Names = std::vector<std::string>;
+        bool active = false;  // Ordering is in use; otherwise functions see current values
+        bool solvingArgs = false;  // In a solve that isn't the last
+        bool failed = false;  // Solving the arguments failed
+        int phase = 0;  // Number of solves done
+        std::vector<std::pair<Names, Names>> deps;  // (arguments, other variables) of constraints
+        std::map<std::string, int> levels;  // Phase solving the variable; 0 if not present
+        int level(const Names& args) const;  // Phase to apply a constraint with such arguments
+    };
+    FuncPhases m_funcPhases;
     bool isFrozenVar(const std::string& name,
                      const VlRandomVar& var) const;  // true if this var is currently frozen
+    // rand_mode state array that holds the state of the variable
+    const VlQueue<CData>* randmodep(const std::string& name) const {
+        return m_staticVars.count(name) ? m_static_randmodep : m_randmodep;
+    }
+    bool isFrozenElem(const std::string& name, const VlRandomVar& var, int j) const;
     bool hasFrozenVar() const;  // true if any var is currently rand_mode(0)-frozen
 
     // PRIVATE METHODS
@@ -964,6 +991,19 @@ public:
         hard(std::move(constraint), {name});
     }
     void disable_soft(const std::string& varName);
+    // Apply constraints using functions in phases, until the next solve
+    void start_func_phases() {
+        m_funcPhases = FuncPhases{};
+        m_funcPhases.active = true;
+    }
+    void end_func_phases() { m_funcPhases = FuncPhases{}; }
+    void copy_func_phases(const VlRandomizer& other) { m_funcPhases = other.m_funcPhases; }
+    // Register a constraint using functions with the given random variables as arguments, and
+    // its other variables. True if the arguments are solved, so the constraint applies now
+    bool func_constraint(std::initializer_list<const char*> args,
+                         std::initializer_list<const char*> vars);
+    // Solve the next function arguments. True if so, then constraints must be set up again
+    bool solve_func_args(VlRNGReseeds& rngr);
     void clearConstraints();
     void clearAll();  // Clear both constraints and variables
     void markRandc(const std::string& name);  // Mark variable as randc for cyclic tracking
@@ -1046,6 +1086,7 @@ public:
         }
         return true;
     }
+    bool solve_func_args() { return VlRandomizer::solve_func_args(m_rng); }
     bool next() { return VlRandomizer::next(m_rng); }
 };
 

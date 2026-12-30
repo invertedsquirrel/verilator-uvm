@@ -48,9 +48,18 @@ union RandomizeMode final {
     // MEMBERS
     struct {
         bool usesMode : 1;  // Variable/constraint uses rand_mode/constraint_mode
-        uint32_t index : 31;  // Index of var/constraint in rand_mode/constraint_mode vector
+        bool perElement : 1;  // Unpacked array with a mode for each element, from index up
+        uint32_t index : 30;  // Index of var/constraint in rand_mode/constraint_mode vector
     };
     uint64_t asUQuad;  // Representation as int to be stored in nodep->user*
+
+    // METHODS
+    // Number of entries used in the rand_mode vector
+    uint32_t entries(const AstVar* varp) const {
+        return perElement ? varp->dtypep()->arrayUnpackedElements() : 1;
+    }
+    // Index as passed to VlRandomizer::write_var, see VlRandomVar::RANDMODE_PER_ELEM
+    uint32_t writeVarIndex() const { return index | (perElement ? (1U << 31) : 0); }
 };
 
 // The rand_mode/constraint_mode state arrays created by the front end
@@ -79,8 +88,11 @@ public:
     // nearest base. user2p is only set on the root class where __Vrandmode was created.
     static AstVar* randModeVarp(AstNodeModule* classp) VL_MT_DISABLED;
     // Guard stmtp by the mode bit, if the variable/constraint uses one
-    static AstNodeStmt* wrapIfMode(const RandomizeMode mode, AstVar* modeVarp,
-                                   AstNodeStmt* stmtp) VL_MT_DISABLED;
+    static AstNodeStmt* wrapIfMode(const RandomizeMode mode, AstVar* modeVarp, AstNodeStmt* stmtp,
+                                   AstNodeExpr* indexp = nullptr) VL_MT_DISABLED;
+    // Index in the mode array for exprp, a reference to the variable or an element of it
+    static AstNodeExpr* newModeIndex(FileLine* fl, const RandomizeMode mode,
+                                     const AstNodeExpr* exprp) VL_MT_DISABLED;
 };
 
 //######################################################################
