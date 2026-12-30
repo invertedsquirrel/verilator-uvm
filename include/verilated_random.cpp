@@ -994,7 +994,31 @@ bool VlRandomizer::next(VlRNGReseeds& rngr) {
     // The next call sets up the constraints again, so don't keep them in an object that might
     // live long, and never be randomized again
     clearConstraints();
+    releaseResizableArrTables();
     return result;
+}
+
+void VlRandomizer::releaseResizableArrTables() {
+    if (m_resizableArrs.empty() || m_arrReleased) return;
+    for (const std::string& name : m_resizableArrs) clear_arr_table(name);
+    m_arrReleased = true;
+    // Variables keep a snapshot of the table; give them the reduced one
+    const auto arrVarsp = std::make_shared<const ArrayInfoMap>(m_arr_vars);
+    for (const auto& var : m_vars) {
+        var.second->clearCountCache();
+        if (var.second->m_arrVarsRefp) var.second->setArrayInfo(arrVarsp);
+    }
+}
+
+void VlRandomizer::restoreResizableArrTables() {
+    if (!m_arrReleased) return;
+    m_arrReleased = false;
+    for (const std::string& name : m_resizableArrs) {
+        const auto it = m_vars.find(name);
+        if (it == m_vars.end()) continue;
+        it->second->rerecordArrTable(*this);
+        it->second->clearCountCache();
+    }
 }
 
 int VlRandomizer::FuncPhases::level(const Names& args) const {
@@ -1023,6 +1047,7 @@ bool VlRandomizer::func_constraint(std::initializer_list<const char*> args,
 }
 
 bool VlRandomizer::solve_func_args(VlRNGReseeds& rngr) {
+    restoreResizableArrTables();
     FuncPhases& phases = m_funcPhases;
     if (!phases.active || phases.failed) return false;
     const std::vector<std::pair<FuncPhases::Names, FuncPhases::Names>> deps
@@ -1088,6 +1113,7 @@ bool VlRandomizer::solve_func_args(VlRNGReseeds& rngr) {
 }
 
 bool VlRandomizer::nextRandomize(VlRNGReseeds& rngr, bool checkOnly) {
+    restoreResizableArrTables();
     // No rand variables: randomize() still checks the constraints (IEEE 1800-2023 18.11.1)
     if (!checkOnly && m_vars.empty() && m_uniqueArrays.empty() && m_constraints.empty()) {
         return true;
