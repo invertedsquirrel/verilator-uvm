@@ -250,6 +250,40 @@ private:
         setp->user1(true);
         return setp;
     }
+    // A clocking output drives a net as a continuous assignment would (IEEE 1800-2023 14.16.2), so
+    // it must be resolved with the other drivers of the net, not overwrite the resolved value.
+    // Create a variable to drive instead, assigned to the net once driven. Return the variable
+    // enabling that assignment, with the driven variable in user1p, or nullptr if not a net.
+    AstVar* createNetDriver(AstClockingItem* itemp, const AstVar* clockvarp) {
+        AstNodeExpr* const exprp = itemp->exprp();
+        const AstNodeVarRef* const refp = VN_CAST(exprp, NodeVarRef);
+        if (!refp || !refp->varp()->isNet()) return nullptr;
+        const AstNodeDType* const dtypep = exprp->dtypep()->skipRefp();
+        if (!dtypep->isIntegralOrPacked()) return nullptr;
+        FileLine* const flp = itemp->fileline();
+        AstVar* const valuep = new AstVar{flp, VVarType::MODULETEMP,
+                                          "__VclockingNet__" + clockvarp->name(), exprp->dtypep()};
+        valuep->lifetime(VLifetime::STATIC_EXPLICIT);
+        AstVar* const enp
+            = new AstVar{flp, VVarType::MODULETEMP, "__VclockingNetEn__" + clockvarp->name(),
+                         itemp->findBitDType()};
+        enp->lifetime(VLifetime::STATIC_EXPLICIT);
+        enp->user1p(valuep);
+        m_modp->addStmtsp(valuep);
+        m_modp->addStmtsp(enp);
+        m_modp->addStmtsp(
+            new AstInitialStatic{flp, new AstAssign{flp, new AstVarRef{flp, enp, VAccess::WRITE},
+                                                    new AstConst{flp, AstConst::BitFalse{}}}});
+        V3Number highZ{itemp, exprp->width()};
+        highZ.setAllBitsZ();
+        AstCond* const condp
+            = new AstCond{flp, new AstVarRef{flp, enp, VAccess::READ},
+                          new AstVarRef{flp, valuep, VAccess::READ}, new AstConst{flp, highZ}};
+        AstNodeExpr* const netp = exprp->cloneTreePure(false);
+        VN_AS(netp, NodeVarRef)->access(VAccess::WRITE);
+        m_modp->addStmtsp(new AstAlways{new AstAssignW{flp, netp, condp}});
+        return enp;
+    }
     // Clocking block of a clocking item
     static AstClocking* clockingOf(const AstClockingItem* itemp) {
         UASSERT_OBJ(itemp->user3p(), itemp, "Clocking item not captured in a clocking block");
@@ -441,11 +475,16 @@ private:
             });
             AstVarRef* const skewedReadRefp = new AstVarRef{flp, varp, VAccess::READ};
             skewedReadRefp->user1(true);
-            // Initialize the clockvar
+            AstVar* const netEnVarp = createNetDriver(nodep, varp);
+            // Initialize the clockvar. Bits of a net not driven yet must not drive the value that
+            // other drivers gave it.
+            AstNodeExpr* const initp = netEnVarp ? static_cast<AstNodeExpr*>(new AstConst{
+                                                       flp, AstConst::DTyped{}, exprp->dtypep()})
+                                                 : exprp->cloneTreePure(false);
             AstVarRef* const skewedWriteRefp = new AstVarRef{flp, varp, VAccess::WRITE};
             skewedWriteRefp->user1(true);
-            AstInitialStatic* const initClockvarp = new AstInitialStatic{
-                flp, new AstAssign{flp, skewedWriteRefp, exprp->cloneTreePure(false)}};
+            AstInitialStatic* const initClockvarp
+                = new AstInitialStatic{flp, new AstAssign{flp, skewedWriteRefp, initp}};
             m_modp->addStmtsp(initClockvarp);
             // Each drive is recorded, so the signal is also assigned when driven with the same
             // value again, e.g. after another assignment to the signal (IEEE 1800-2023 14.16.2)
@@ -466,10 +505,21 @@ private:
                 = V3Timing::delayToTicks(skewp->cloneTree(false), m_modp->timeunit());
             const bool zeroSkew = ticksp->isZero();
             VL_DO_DANGLING(ticksp->deleteTree(), ticksp);
+            // A net is driven through its driver variable, which drives the net once enabled
+            AstNodeExpr* const sigp
+                = netEnVarp ? new AstVarRef{flp, VN_AS(netEnVarp->user1p(), Var), VAccess::WRITE}
+                            : exprp;
+            const auto newApplyp = [&](AstNodeExpr* valuep, AstVar* bitsp) -> AstNodeStmt* {
+                AstNodeStmt* const stmtsp = newDrivenAssignp(flp, sigp, valuep, bitsp);
+                if (!netEnVarp) return stmtsp;
+                return AstNode::addNext(
+                    stmtsp, new AstAssign{flp, new AstVarRef{flp, netEnVarp, VAccess::WRITE},
+                                          new AstConst{flp, AstConst::BitTrue{}}});
+            };
             if (zeroSkew || !skewp->fileline()->timingOn()) {
                 // Drive the var in Re-NBA (IEEE 1800-2023 14.16), ignoring skews where timing is
                 // turned off
-                ifp->addThensp(newDrivenAssignp(flp, exprp, skewedReadRefp, bitsVarp));
+                ifp->addThensp(newApplyp(skewedReadRefp, bitsVarp));
                 AstSenTree* senTreep = m_clockingp->sentreep()->cloneTree(false);
                 forEachPacked(drivenVarp->dtypep(), [&](const SelectFunc& selectp) {
                     senTreep->addSensesp(
@@ -488,8 +538,8 @@ private:
                     = bitsVarp ? makeForkLocalp(itemp, "__VclockingBits",
                                                 new AstVarRef{flp, bitsVarp, VAccess::READ})
                                : nullptr;
-                AstNodeStmt* applyp = newDrivenAssignp(
-                    flp, exprp, new AstVarRef{flp, valueVarp, VAccess::READ}, takenBitsVarp);
+                AstNodeStmt* applyp
+                    = newApplyp(new AstVarRef{flp, valueVarp, VAccess::READ}, takenBitsVarp);
                 AstFork* const forkp = new AstFork{flp, VJoinType::JOIN_NONE};
                 forkp->immediateStart(true);
                 forkp->addForksp(itemp);
@@ -512,6 +562,7 @@ private:
                 }
                 itemp->addStmtsp(applyp);
             }
+            if (sigp != exprp) VL_DO_DANGLING(sigp->deleteTree(), sigp);
             ifp->addThensp(newDrivenClearp(flp, drivenVarp));
         } else if (nodep->direction() == VDirection::INPUT) {
             // Ref to the clockvar
