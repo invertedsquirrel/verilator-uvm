@@ -4246,6 +4246,19 @@ class LinkDotResolveVisitor final : public VNVisitor {
         m_ds.init(m_curSymp);
         iterateNull(nodep);
     }
+    // Element type of a variable, or nullptr if a type reference is not linked yet
+    const AstNodeDType* linkedElemDTypep(const AstNodeDType* dtypep) {
+        while (dtypep) {
+            dtypep = dtypep->skipRefOrNullp();
+            if (!dtypep) break;
+            const AstNodeDType* const subp = dtypep->subDTypep();
+            if (!subp) return dtypep;
+            dtypep = subp;
+        }
+        // Type references may remain unresolved in the primary pass
+        if (m_statep->forPrimary()) m_ds.m_unresolvedClass = true;
+        return nullptr;
+    }
     const AstNodeDType* getExprDTypep(const AstNodeExpr* selp) {
         while (const AstNodePreSel* const sp = VN_CAST(selp, NodePreSel)) selp = sp->fromp();
         if (const AstMemberRef* const memberRefp = VN_CAST(selp, MemberRef)) {
@@ -4262,7 +4275,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                             dtypep = nodep->childDTypep();
                             return nodep->name() == name;
                         });
-                    if (found) return dtypep->elemDTypep();
+                    if (found) return linkedElemDTypep(dtypep);
                     selp->v3error("Class " << classRefp->prettyNameQ()
                                            << " does not contain field " << selp->prettyNameQ());
                 } else {
@@ -4272,7 +4285,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 }
             }
         } else if (const AstNodeVarRef* const varRefp = VN_CAST(selp, NodeVarRef)) {
-            return varRefp->varp()->childDTypep()->elemDTypep();
+            return linkedElemDTypep(varRefp->varp()->childDTypep());
         }
         return nullptr;
     }
