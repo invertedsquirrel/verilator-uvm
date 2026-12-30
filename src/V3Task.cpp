@@ -55,6 +55,7 @@ class TaskBaseVertex VL_NOT_FINAL : public V3GraphVertex {
     VL_RTTI_IMPL(TaskBaseVertex, V3GraphVertex);
     AstNode* m_impurep = nullptr;  // Node causing impure function w/ outside references
     bool m_noInline = false;  // Marked with pragma
+    uint64_t m_copies = 0;  // Copies of the code after inlining into callers; 0 if not known yet
 public:
     explicit TaskBaseVertex(V3Graph* graphp)
         : V3GraphVertex{graphp} {}
@@ -64,6 +65,8 @@ public:
     void impure(AstNode* nodep) { m_impurep = nodep; }
     bool noInline() const { return m_noInline; }
     void noInline(bool flag) { m_noInline = flag; }
+    uint64_t copies() const { return m_copies; }
+    void copies(uint64_t value) { m_copies = value; }
 };
 
 class TaskFTaskVertex final : public TaskBaseVertex {
@@ -263,31 +266,57 @@ private:
         }
     }
 
+    // Decide whether to inline a function, after deciding on all its callers, as these make
+    // copies of the calls
+    void decideInliningRecurse(TaskBaseVertex* vtxp) {
+        if (vtxp->copies()) return;  // Already decided, or recursive
+        vtxp->copies(1);
+        if (vtxp->noInline()) return;
+        TaskFTaskVertex* const ftVtxp = vtxp->cast<TaskFTaskVertex>();
+        if (!ftVtxp) return;
+        static constexpr uint64_t MAX_COPIES = 1ULL << 32;  // Avoids overflow
+        uint64_t copies = 0;
+        for (const V3GraphEdge& edge : ftVtxp->inEdges()) {
+            TaskBaseVertex* const callerp = edge.fromp()->as<TaskBaseVertex>();
+            decideInliningRecurse(callerp);
+            copies = std::min(MAX_COPIES, copies + callerp->copies() * edge.weight());
+        }
+        decideInlining(ftVtxp, copies);
+        if (!ftVtxp->noInline() && copies) ftVtxp->copies(copies);
+    }
+    // True if inlining adds so many nodes that it outweighs any optimization, e.g. of a
+    // function with a large lookup table, called from many places
+    static bool excessiveInlining(const TaskFTaskVertex* ftVtxp, uint64_t copies) {
+        static constexpr uint64_t MAX_ADDED_NODES = 100000;
+        if (copies < 2) return false;
+        return static_cast<uint64_t>(ftVtxp->nodep()->nodeCount()) * (copies - 1)
+               > MAX_ADDED_NODES;
+    }
+    static void decideInlining(TaskFTaskVertex* ftVtxp, uint64_t copies) {
+        // If inlining blanked disabled, don't do it. Note this usually
+        // results in large amounts of breakage so is mostly for testing.
+        if (!v3Global.opt.fInlineFuncs()) {
+            ftVtxp->noInline(true);
+            return;
+        }
+
+        // If eagerly inlining (historic - and still default - behaviour) then nothing to do,
+        // unless the copies would take excessive memory
+        if (v3Global.opt.fInlineFuncsEager() && !excessiveInlining(ftVtxp, copies)) return;
+
+        AstNodeFTask* const ftaskp = ftVtxp->nodep();
+        // We are relying on inlining of some internal functions for
+        // functional corretness. Probably that's not a good thing?
+        if (!ftaskp->verilogFunction()) return;
+        // Non-inlned public functions are a bit broken right now, so keep
+        // inlining them (internal calls are inlined + keep public version)
+        if (ftaskp->taskPublic()) return;
+        // If the function is pure, it's OK not to inline, so don't do it
+        if (ftVtxp->pure()) ftVtxp->noInline(true);
+    }
     void decideInlining() {
         for (V3GraphVertex& vtx : m_callGraph.vertices()) {
-            TaskFTaskVertex* const ftVtxp = vtx.cast<TaskFTaskVertex>();
-            if (!ftVtxp) continue;
-            // Move on if already decided not to inline
-            if (ftVtxp->noInline()) continue;
-            // If inlining blanked disabled, don't do it. Note this usually
-            // results in large amounts of breakage so is mostly for testing.
-            if (!v3Global.opt.fInlineFuncs()) {
-                ftVtxp->noInline(true);
-                continue;
-            }
-
-            // If eagerly inlining (historic - and still default - behaviour) then nothing to do
-            if (v3Global.opt.fInlineFuncsEager()) continue;
-
-            AstNodeFTask* const ftaskp = ftVtxp->nodep();
-            // We are relying on inlining of some internal functions for
-            // functional corretness. Probably that's not a good thing?
-            if (!ftaskp->verilogFunction()) continue;
-            // Non-inlned public functions are a bit broken right now, so keep
-            // inlining them (internal calls are inlined + keep public version)
-            if (ftaskp->taskPublic()) continue;
-            // If the function is pure, it's OK not to inline, so don't do it
-            if (ftVtxp->pure()) ftVtxp->noInline(true);
+            decideInliningRecurse(vtx.as<TaskBaseVertex>());
         }
     }
 
