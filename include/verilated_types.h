@@ -2796,8 +2796,20 @@ class VlSampleQueue final {
 
 public:
     // METHODS
-    // Push a new sample with the given timestamp to the end of the queue
-    void push(uint64_t time, const T_Sampled& value) { m_queue.push_back({time, value}); }
+    // Push a new sample with the given timestamp to the end of the queue. The skew is the one
+    // later used with pop().
+    void push(uint64_t time, uint64_t skew, const T_Sampled& value) {
+        // Only the last sample of a time can be popped
+        if (!m_queue.empty() && m_queue.back().m_timestamp == time) {
+            m_queue.back().m_value = value;
+            return;
+        }
+        m_queue.push_back({time, value});
+        // Remove samples that can no longer be popped, as there is a later one that is old enough.
+        // Otherwise the queue would grow forever if the clocking event does not happen.
+        if (time < skew) return;
+        while (m_queue.size() > 1 && m_queue[1].m_timestamp <= time - skew) m_queue.pop_front();
+    }
     // Get the latest sample with its timestamp less than or equal to the given skew
     void pop(uint64_t time, uint64_t skew, T_Sampled& value) {
         if (time < skew) return;
