@@ -2488,10 +2488,26 @@ class VlDeleter final {
     mutable VerilatedMutex m_mutex;  // Mutex protecting the 'new garbage' queue
     mutable VerilatedMutex m_deleteMutex;  // Mutex protecting the delete queue
 
+    // Cycle collector state. Every class object created with this deleter is linked into a
+    // registry, so reference cycles that are no longer reachable can be found and freed.
+    mutable VerilatedMutex m_gcMutex;  // Mutex protecting the registry
+    std::vector<VlClass*> m_gcObjs;  // The registry (unordered, nullptr in free slots)
+    std::vector<size_t> m_gcFree;  // Free slots in m_gcObjs
+    std::atomic<size_t> m_gcObjects{0};  // Number of objects in the registry
+    size_t m_gcNextAt = 0;  // Registry size that triggers the next collection
+    uint64_t m_gcMinGrowth = 10000;  // Minimum registry growth between collections
+    // 0 = off, 1 = on, 2 = on with statistics, 3 = collect at every step (testing),
+    // -1 = not configured yet
+    int m_gcMode = -1;
+    uint64_t m_gcCollections = 0;  // Statistic: number of collections
+    uint64_t m_gcFreed = 0;  // Statistic: objects freed by the collector
+    uint64_t m_gcScanned = 0;  // Statistic: objects scanned by the collector
+    double m_gcSeconds = 0;  // Statistic: time spent in the collector
+
 public:
     // CONSTRUCTOR
     VlDeleter() = default;
-    ~VlDeleter() { deleteAll(); }
+    ~VlDeleter();
 
 private:
     VL_UNCOPYABLE(VlDeleter);
@@ -2506,6 +2522,24 @@ public:
 
     // Deletes all queued garbage objects.
     void deleteAll() VL_EXCLUDES(m_mutex) VL_EXCLUDES(m_deleteMutex) VL_MT_SAFE;
+
+    // Cycle collector. Call only at a point where no generated code is running, e.g. at the
+    // start of an evaluation, after deleteAll(). Collects when the registry grew enough.
+    void gcStep(VerilatedContext* contextp) VL_MT_UNSAFE {
+        if (VL_UNLIKELY(m_gcObjects.load(std::memory_order_relaxed) >= m_gcNextAt)) {
+            gcStepSlow(contextp);
+        }
+    }
+    // Run a collection now, return the number of objects freed
+    size_t gcCollect() VL_MT_UNSAFE;
+    // Number of class objects currently alive (registered)
+    size_t gcObjects() const VL_MT_SAFE { return m_gcObjects.load(std::memory_order_relaxed); }
+
+private:
+    friend class VlClass;
+    void gcStepSlow(VerilatedContext* contextp) VL_MT_UNSAFE;
+    inline void gcLink(VlClass* objp) VL_MT_SAFE;
+    inline void gcUnlink(VlClass* objp) VL_MT_SAFE;
 };
 
 //===================================================================
@@ -2513,14 +2547,29 @@ public:
 // object that should destroy it after the counter reaches 0. This allows for easy construction of
 // VlClassRefs from 'this'.
 
+class VlGcVisitor;
+
 class VlClass VL_NOT_FINAL : public VlDeletable {
     // TYPES
     template <typename T_Class>
     friend class VlClassRef;  // Needed for access to the ref counter and deleter
+    friend class VlDeleter;  // Cycle collector
+    friend class VlGcVisitor;  // Cycle collector
 
     // MEMBERS
     std::atomic<size_t> m_counter{1};  // Reference count for this object
     VlDeleter* m_deleterp = nullptr;  // The deleter that will delete this object
+    // Cycle collector state, see VlDeleter::gcCollect
+    static constexpr size_t GC_UNLINKED = ~static_cast<size_t>(0);
+    size_t m_gcIndex = GC_UNLINKED;  // Index in the registry of m_deleterp
+    ptrdiff_t m_gcRefs = 0;  // References not from other registered objects' members
+    uint8_t m_gcState = 0;  // VlGcVisitor::State
+
+    // Set the deleter, and register for cycle collection
+    void setDeleter(VlDeleter& deleter) {
+        m_deleterp = &deleter;
+        deleter.gcLink(this);
+    }
 
     // METHODS
     // Atomically increments the reference counter
@@ -2538,14 +2587,42 @@ public:
     // CONSTRUCTORS
     VlClass() {}
     VlClass(const VlClass& /*copied*/) {}
-    ~VlClass() override = default;
+    ~VlClass() override {
+        if (m_gcIndex != GC_UNLINKED) m_deleterp->gcUnlink(this);
+    }
     // Polymorphic shallow clone. Overridden in each generated concrete class.
     virtual VlClass* clone() const { return nullptr; }
+    // Visit the class handles held in members, for the cycle collector. Overridden in each
+    // generated class. Must visit only handles counted in m_counter; missing some is safe.
+    virtual void __VgcVisit(VlGcVisitor& /*visitor*/) {}
     // METHODS
     size_t refCount() const VL_MT_SAFE { return m_counter; }
     virtual const char* typeName() const { return "VlClass"; }
     virtual std::string to_string() const { return ""; }
 };
+
+void VlDeleter::gcLink(VlClass* objp) VL_MT_SAFE {
+    const VerilatedLockGuard lock{m_gcMutex};
+    if (m_gcFree.empty()) {
+        objp->m_gcIndex = m_gcObjs.size();
+        m_gcObjs.push_back(objp);
+    } else {
+        objp->m_gcIndex = m_gcFree.back();
+        m_gcFree.pop_back();
+        m_gcObjs[objp->m_gcIndex] = objp;
+    }
+    m_gcObjects.store(m_gcObjects.load(std::memory_order_relaxed) + 1,
+                      std::memory_order_relaxed);
+}
+void VlDeleter::gcUnlink(VlClass* objp) VL_MT_SAFE {
+    const VerilatedLockGuard lock{m_gcMutex};
+    // Leave a hole, so no other object is touched; gcCollect compacts
+    m_gcObjs[objp->m_gcIndex] = nullptr;
+    m_gcFree.push_back(objp->m_gcIndex);
+    objp->m_gcIndex = VlClass::GC_UNLINKED;
+    m_gcObjects.store(m_gcObjects.load(std::memory_order_relaxed) - 1,
+                      std::memory_order_relaxed);
+}
 
 //===================================================================
 // Represents the null pointer. Used for:
@@ -2616,28 +2693,28 @@ public:
         : m_objp{new T_Class} {
         // Instantly init the object to presevrve RAII
         m_objp->init(std::forward<T_Args>(args)...);
-        m_objp->m_deleterp = &deleter;
+        m_objp->setDeleter(deleter);
     }
     VlClassRef(VlDeleter& deleter, VlClassRefNoInit)
         : m_objp{new T_Class} {
-        m_objp->m_deleterp = &deleter;
+        m_objp->setDeleter(deleter);
     }
     VlClassRef(VlDeleter& deleter, T_Class&& args)
         // Move constructor
         : m_objp{new T_Class{std::forward<T_Class>(args)}} {
-        m_objp->m_deleterp = &deleter;
+        m_objp->setDeleter(deleter);
     }
     VlClassRef(VlDeleter& deleter, const T_Class& args)
         // Copy constructor
         : m_objp{new T_Class{args}} {
-        m_objp->m_deleterp = &deleter;
+        m_objp->setDeleter(deleter);
     }
     VlClassRef(VlDeleter& deleter, T_Class& args)
         // Copy constructor - this is required since if `T_Class&`
         // will be provided a compiler will match it to the constructor
         // with variadic template instead of `T_Class&&`
         : m_objp{new T_Class{args}} {
-        m_objp->m_deleterp = &deleter;
+        m_objp->setDeleter(deleter);
     }
     // Explicit to avoid implicit conversion from 0
     explicit VlClassRef(T_Class* objp)
@@ -2709,7 +2786,7 @@ public:
     VlClassRef clone(VlDeleter& deleter) const {
         VlClass* clonedp = m_objp->clone();
         if (VL_UNLIKELY(!clonedp)) return {};
-        clonedp->m_deleterp = &deleter;
+        clonedp->setDeleter(deleter);
         VlClassRef result;
         result.m_objp = dynamic_cast<T_Class*>(clonedp);
         return result;
@@ -2776,6 +2853,108 @@ inline std::string VL_TO_STRING_DEREF(const VlClassRef<T_Lhs>& obj) {
 template <typename T_Lhs>  // Specialization
 inline std::string VL_TO_STRING_DEREF(VlClassRef<T_Lhs>& obj) {
     return obj ? obj->to_string() : "null";
+}
+
+//=============================================================================
+// Cycle collector visitor. Generated VlClass::__VgcVisit methods call vlGcVisit on each member
+// that may hold class handles; vlGcVisit passes each non-null handle to the visitor, or in
+// CLEAR mode drops the handles.
+
+class VlGcVisitor final {
+public:
+    enum Mode : uint8_t {
+        SUBTRACT,  // Discount a reference from the object's external reference count
+        MARK,  // Mark the object reachable
+        CLEAR  // Drop the visited handles
+    };
+    enum State : uint8_t {
+        UNTRACKED = 0,  // Not part of the current collection
+        TENTATIVE,  // Maybe unreachable
+        REACHABLE  // Reachable from an external reference
+    };
+
+private:
+    const Mode m_mode;  // What to do with the visited handles
+    std::vector<VlClass*>& m_stack;  // Objects to visit (MARK)
+
+public:
+    VlGcVisitor(Mode mode, std::vector<VlClass*>& stack)
+        : m_mode{mode}
+        , m_stack{stack} {}
+    bool clearing() const { return m_mode == CLEAR; }
+    // Visit an object referenced by a counted handle
+    void visit(VlClass* objp) {
+        if (m_mode == SUBTRACT) {
+            if (objp->m_gcState != UNTRACKED) --objp->m_gcRefs;
+        } else if (objp->m_gcState == TENTATIVE) {
+            objp->m_gcState = REACHABLE;
+            m_stack.push_back(objp);
+        }
+    }
+};
+
+// Whether a type may hold class handles
+template <typename T>
+struct VlGcHasRefs : std::false_type {};
+template <typename T_Class>
+struct VlGcHasRefs<VlClassRef<T_Class>> : std::true_type {};
+template <typename T_Value, size_t N_MaxSize>
+struct VlGcHasRefs<VlQueue<T_Value, N_MaxSize>> : VlGcHasRefs<T_Value> {};
+template <typename T_Key, typename T_Value>
+struct VlGcHasRefs<VlAssocArray<T_Key, T_Value>>
+    : std::integral_constant<bool, VlGcHasRefs<T_Key>::value || VlGcHasRefs<T_Value>::value> {};
+template <typename T_Value, std::size_t N_Depth>
+struct VlGcHasRefs<VlUnpacked<T_Value, N_Depth>> : VlGcHasRefs<T_Value> {};
+
+// Types not listed below (e.g. structs) are not visited. Their handles count as external
+// references, which keeps the referenced objects alive (safe, may leak cycles).
+template <typename T>
+inline void vlGcVisit(VlGcVisitor&, const T&) {}
+template <typename T_Class>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlClassRef<T_Class>& ref);
+template <typename T_Value, size_t N_MaxSize>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlQueue<T_Value, N_MaxSize>& queue);
+template <typename T_Key, typename T_Value>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlAssocArray<T_Key, T_Value>& assoc);
+template <typename T_Value, std::size_t N_Depth>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlUnpacked<T_Value, N_Depth>& array);
+
+template <typename T_Class>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlClassRef<T_Class>& ref) {
+    if (!ref) return;
+    if (visitor.clearing()) {
+        // Members are not const; only container keys are, and those are cleared via the
+        // container
+        const_cast<VlClassRef<T_Class>&>(ref) = VlNull{};
+    } else {
+        visitor.visit(ref.operator->());
+    }
+}
+template <typename T_Value, size_t N_MaxSize>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlQueue<T_Value, N_MaxSize>& queue) {
+    if (!VlGcHasRefs<T_Value>::value) return;
+    if (visitor.clearing()) {
+        const_cast<VlQueue<T_Value, N_MaxSize>&>(queue).clear();
+        return;
+    }
+    for (const T_Value& value : queue) vlGcVisit(visitor, value);
+}
+template <typename T_Key, typename T_Value>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlAssocArray<T_Key, T_Value>& assoc) {
+    if (!VlGcHasRefs<VlAssocArray<T_Key, T_Value>>::value) return;
+    if (visitor.clearing()) {
+        const_cast<VlAssocArray<T_Key, T_Value>&>(assoc).clear();
+        return;
+    }
+    for (const auto& item : assoc) {
+        if (VlGcHasRefs<T_Key>::value) vlGcVisit(visitor, item.first);
+        if (VlGcHasRefs<T_Value>::value) vlGcVisit(visitor, item.second);
+    }
+}
+template <typename T_Value, std::size_t N_Depth>
+inline void vlGcVisit(VlGcVisitor& visitor, const VlUnpacked<T_Value, N_Depth>& array) {
+    if (!VlGcHasRefs<T_Value>::value) return;
+    for (std::size_t i = 0; i < N_Depth; ++i) vlGcVisit(visitor, array.m_storage[i]);
 }
 
 //=============================================================================

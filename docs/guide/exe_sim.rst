@@ -52,6 +52,27 @@ Options:
    simulation runtime. Also affects number of `$stop` calls needed before
    exit. Does not affect `$fatal`. Defaults to 1.
 
+.. option:: +verilator+gc+min+<value>
+
+   Set the minimum growth in the number of live class objects between two
+   runs of the class cycle collector. The collector runs when the number of
+   live class objects has grown by the larger of this value and the number
+   of objects alive after the previous run. Defaults to 10000. The
+   :code:`VERILATOR_GC_MIN` environment variable also sets this value.
+
+.. option:: +verilator+gc+off
+
+   Disable the class cycle collector. Class objects are then freed only by
+   reference counting, so objects in unreachable reference cycles are never
+   freed. Setting the :code:`VERILATOR_GC` environment variable to
+   :code:`off` has the same effect.
+
+.. option:: +verilator+gc+stats
+
+   Print statistics for each run of the class cycle collector, and a
+   summary when the model is destroyed. Setting the :code:`VERILATOR_GC`
+   environment variable to :code:`stats` has the same effect.
+
 .. option:: +verilator+help
 
    Display help and exit.
