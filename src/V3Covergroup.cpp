@@ -299,6 +299,7 @@ class FunctionalCoverageVisitor final : public VNVisitor {
             , prevVarp{nullptr} {}
     };
 
+    std::set<AstCoverCross*> m_droppedCrosses;  // Crosses of crosses: drop (COVERIGN)
     std::set<std::string> m_crossedCpNames;  // Coverpoints referenced by a cross
     std::map<std::string, AstVar*> m_cpVarMap;  // Coverpoint name -> its VlCoverpoint member
     struct BinRuns final {
@@ -342,8 +343,6 @@ class FunctionalCoverageVisitor final : public VNVisitor {
     V3UniqueNames m_seqposNames{"__Vseqpos"};
     VDouble0 m_statTransitionTables;  // Statistic tracking
     std::vector<AstNodeExpr*> m_detachedValues;  // Array-bin values m_cpBins refers to
-    std::set<AstCoverCross*>
-        m_droppedCrosses;  // Crosses with a bare-variable item: drop (COVERIGN)
     std::map<uint32_t, AstCoverpointDType*> m_cpDTypes;  // Hit-list bound -> interned dtype
     using CrossShape = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, bool>;
     std::map<CrossShape, AstCoverCrossDType*> m_cxDTypes;
@@ -530,18 +529,15 @@ class FunctionalCoverageVisitor final : public VNVisitor {
 
         lowerCovergroupOptions();
 
-        // Scan every cross item to record the coverpoints it references (the cross dimensions)
-        // and to flag any cross naming a bare variable -- a would-be implicit coverpoint, which
-        // Verilator does not synthesize.  An unresolvable item drops only that one cross (with a
-        // COVERIGN in generateCrossCode), leaving the rest of the covergroup intact.
-        for (AstCoverCross* crossp : m_coverCrosses) {
+        // Record the coverpoints the crosses reference. V3LinkParse made implicit coverpoints for
+        // items naming a variable.  An unsupported cross of a cross is dropped (with a COVERIGN in
+        // generateCrossCode), leaving the rest of the covergroup intact.
+        for (AstCoverCross* const crossp : m_coverCrosses) {
             for (AstNode* const itemp : crossp->itemspList()) {
-                const AstCoverpointRef* const refp = VN_AS(itemp, CoverpointRef);
-                if (refp->exprp()) continue;  // hierarchical ref: dropped in generateCrossCode
-                if (m_coverpointMap.find(refp->name()) == m_coverpointMap.end()) {
-                    m_droppedCrosses.insert(crossp);  // bare variable: drop this cross only
+                if (m_coverpointMap.count(itemp->name())) {
+                    m_crossedCpNames.insert(itemp->name());
                 } else {
-                    m_crossedCpNames.insert(refp->name());
+                    m_droppedCrosses.insert(crossp);  // Cross of a cross
                 }
             }
         }
@@ -566,12 +562,9 @@ class FunctionalCoverageVisitor final : public VNVisitor {
             if (m_droppedCrosses.count(crossp)) continue;
             for (AstNode* const itemp : crossp->itemspList()) {
                 const AstCoverpointRef* const refp = VN_AS(itemp, CoverpointRef);
-                if (refp->exprp()) continue;
-                const auto point = m_coverpointMap.find(refp->name());
-                if (point != m_coverpointMap.end()) {
-                    consumers[point->second].push_back(crossp);
-                    inputs[crossp].push_back(point->second);
-                }
+                AstCoverpoint* const pointp = m_coverpointMap.at(refp->name());
+                consumers[pointp].push_back(crossp);
+                inputs[crossp].push_back(pointp);
             }
             // The values of a filter's bin tuples are known when the covergroup is constructed
             if (crossp->exists([](const AstCoverCrossWith*) { return true; })) {
@@ -2270,7 +2263,8 @@ class FunctionalCoverageVisitor final : public VNVisitor {
     // sample completes them, so the bin counts the sample once however many do (IEEE 1800-2023
     // 19.5.2):
     //   hit = 0; <sequences>
-    //   if (hit) { m_cp.incrementBin/recordHit(idx); [illegal: $error; $stop] }
+    //   if (hit && iff) { m_cp.incrementBin/recordHit(idx); [illegal: $error; $stop] }
+    // The bin's guard is that of the sample that would count, the completing one.
     void generateTransitionBin(AstCoverpoint* coverpointp, AstCoverBin* binp, AstNodeExpr* exprp,
                                const ConvBinTarget& tgt) {
         if (!exprp->dtypep()->skipRefp()->isIntegralOrPacked()) {
@@ -2298,7 +2292,9 @@ class FunctionalCoverageVisitor final : public VNVisitor {
                 fl, "Illegal transition bin " + binp->prettyNameQ() + " hit in coverpoint "
                         + coverpointp->prettyNameQ()));
         }
-        addSampleStmt(new AstIf{fl, new AstVarRef{fl, hitVarp, VAccess::READ}, actionp, nullptr});
+        AstNodeExpr* condp = new AstVarRef{fl, hitVarp, VAccess::READ};
+        if (binp->iffp()) condp = new AstLogAnd{fl, condp, binp->iffp()->cloneTree(false)};
+        addSampleStmt(new AstIf{fl, condp, actionp, nullptr});
     }
 
     // Route a coverpoint through a VlCoverpoint member: emit the member, its sample()
@@ -2656,6 +2652,10 @@ class FunctionalCoverageVisitor final : public VNVisitor {
         return new AstLte{fl, exprp->cloneTree(false), widep};
     }
 
+    static bool constantBound(const AstNode* nodep) {
+        return VN_IS(nodep, Const) || VN_IS(nodep, Unbounded);
+    }
+
     // Build the condition that exprp matches one of a transition item's values, resolved to the
     // coverpoint's type as bin values are (IEEE 1800-2023 19.5.7).  V3Width folded each constant
     // value (widthCovergroupRanges), so a value not an AstConst is not constant.  Non-owning:
@@ -2665,7 +2665,9 @@ class FunctionalCoverageVisitor final : public VNVisitor {
         AstNodeExpr* condp = nullptr;
 
         for (AstNode* const valp : itemp->valuespList()) {
-            if (!VN_IS(valp, Const)) {
+            const AstInsideRange* const rangep = VN_CAST(valp, InsideRange);
+            if (rangep ? !constantBound(rangep->lhsp()) || !constantBound(rangep->rhsp())
+                       : !VN_IS(valp, Const)) {
                 valp->v3error("Non-constant expression in transition bin; "
                               "values must be constants (IEEE 1800-2023 19.5)");
                 return new AstConst{valp->fileline(), AstConst::BitFalseErroring{}};
@@ -2677,7 +2679,7 @@ class FunctionalCoverageVisitor final : public VNVisitor {
                 condp = singleCondp;
             }
         }
-        // An item without values, the parser having ignored its unsupported ranges, holds none
+        // An item without values, the parser having ignored its tolerance ranges, holds none
         return condp ? condp : new AstConst{itemp->fileline(), AstConst::BitFalse{}};
     }
 
@@ -2685,7 +2687,8 @@ class FunctionalCoverageVisitor final : public VNVisitor {
     // resolved as buildTransitionItemCondition resolves them, and so not as wildcards: the
     // parser drops a wildcard transition list as unsupported.  Per item, its number of values,
     // then the values, ascending once each for a binary search, as the coverpoint's words.
-    // False for a value not a resolved constant, which the generated matching reports.
+    // False for a range, which only the generated matching implements, or a value not a resolved
+    // constant, which it reports.
     static bool transitionTable(AstNodeExpr* exprp, const std::vector<AstCoverTransItem*>& items,
                                 std::vector<std::string>& entries) {
         const auto less = [](const V3Number& lhs, const V3Number& rhs) { return lhs.isLt(rhs); };
@@ -3992,40 +3995,15 @@ class FunctionalCoverageVisitor final : public VNVisitor {
     AstVar* generateCrossCode(AstCoverCross* crossp) {
         UINFO(4, "  Generating code for cross: " << crossp->name());
 
-        // Non-standard hierarchical/dotted cross item (e.g. 'cross a.b'): an implicit coverpoint
-        // over the referenced expression (carried in refp->exprp()).  The grammar already warned
-        // NONSTD; implicit coverpoints are not yet implemented, so generate no sampling code for
-        // this cross.  When support is added the implicit coverpoint should be synthesized
-        // upstream (V3LinkParse) as a real AstCoverpoint so it flows through the normal coverpoint
-        // path - by here coverpoint lowering has already run.
-        for (AstNode* const itemp : crossp->itemspList()) {
-            const AstCoverpointRef* const refp = VN_AS(itemp, CoverpointRef);
-            if (refp->exprp()) {
-                refp->v3warn(COVERIGN,
-                             "Unsupported: cross of hierarchical reference (implicit coverpoint)");
-                return nullptr;
-            }
-        }
-
-        // A cross naming a bare variable (implicit coverpoint, which Verilator does not
-        // synthesize) is dropped entirely with a COVERIGN warning -- it produces no coverage
-        // either way -- but only this cross is dropped; its sibling crosses are still generated
-        // and the real coverpoints it referenced remain as independent coverpoints.
         if (m_droppedCrosses.count(crossp)) {
-            for (AstNode* const itemp : crossp->itemspList()) {
-                const AstCoverpointRef* const refp = VN_AS(itemp, CoverpointRef);
-                if (m_coverpointMap.find(refp->name()) == m_coverpointMap.end()) {
-                    refp->v3warn(COVERIGN, "Unsupported: cross of "
-                                               << refp->prettyNameQ()
-                                               << " which is not a coverpoint (implicit "
-                                                  "coverpoint)");
-                    break;
-                }
+            for (const AstNode* const itemp : crossp->itemspList()) {
+                if (m_coverpointMap.count(itemp->name())) continue;
+                itemp->v3warn(COVERIGN, "Unsupported: cross of cross " << itemp->prettyNameQ());
+                break;
             }
             return nullptr;
         }
 
-        // Every cross that isn't dropped routes through a VlCoverCross member.
         return generateCross(crossp);
     }
 

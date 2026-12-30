@@ -1,0 +1,12 @@
+t.cg.guarded.bad [illegal]: 0
+t.cg.guarded.both: 2
+t.cg.guarded.ignored [ignore]: 0
+t.cg.guarded.off: 1
+t.cg.guarded.on: 1
+t.cg.guarded.several: 3
+t.cg.ranged.all: 2
+t.cg.ranged.first: 1
+t.cg.ranged.gated: 4
+t.cg.ranged.last: 1
+t.cg.ranged.lists: 2
+t.cg.ranged.steps: 1
