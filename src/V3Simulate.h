@@ -943,6 +943,33 @@ private:
         m_reclaimValuesp.push_back(valuep);
         setValue(nodep, valuep);
     }
+    void visit(AstCvtUnpackToQueue* nodep) override {
+        if (!m_params) {
+            badNodeType(nodep);
+            return;
+        }
+        checkNodeInfo(nodep);
+        iterateChildrenConst(nodep);
+        if (m_checkOnly || !optimizable()) return;
+        const AstConsArray* const arrayp = VN_CAST(fetchValueNull(nodep->fromp()), ConsArray);
+        if (!arrayp || !VN_IS(nodep->dtypep()->skipRefp(), DynArrayDType)) {
+            clearOptimizable(nodep, "Unsupported array conversion");
+            return;
+        }
+        AstConsDynArray* const valuep = new AstConsDynArray{nodep->fileline()};
+        valuep->dtypep(nodep->dtypep());
+        m_reclaimValuesp.push_back(valuep);
+        const AstUnpackArrayDType* const arrayDtp
+            = VN_AS(arrayp->dtypep()->skipRefp(), UnpackArrayDType);
+        const int elements = arrayDtp->elementsConst();
+        for (int i = 0; i < elements; ++i) {
+            // The leftmost element becomes the first (IEEE 1800-2023 7.6)
+            const int index = arrayDtp->declRange().ascending() ? i : elements - 1 - i;
+            valuep->addItemsp(new AstConsDynArrayItem{nodep->fileline(),
+                                                      arrayp->valuep(index)->cloneTree(false)});
+        }
+        setValue(nodep, valuep);
+    }
     void visit(AstConsStruct* nodep) override {
         if (!m_params) {
             badNodeType(nodep);

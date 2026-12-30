@@ -3477,7 +3477,30 @@ class ConstVisitor final : public VNVisitor {
 
     // Not folded, so not constant
     void visit(AstAssocSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
-    void visit(AstDynArraySel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
+    void visit(AstDynArraySel* nodep) override {
+        iterateChildren(nodep);
+        // Element of a constant array, or of a parameter
+        const AstConst* const bitp = VN_CAST(nodep->bitp(), Const);
+        if (!bitp || bitp->num().isAnyXZ() || !bitp->num().fitsInUInt()) return;
+        AstNode* arrayp = nodep->fromp();
+        if (const AstVarRef* const refp = VN_CAST(arrayp, VarRef)) {
+            if (!refp->varp()->isParam()) return;
+            arrayp = refp->varp()->valuep();
+        }
+        AstConsDynArray* const consp = VN_CAST(arrayp, ConsDynArray);
+        if (!consp || consp->sizep()) return;
+        uint32_t index = bitp->toUInt();
+        for (AstConsDynArrayItem* itemp = consp->itemsp(); itemp;
+             itemp = VN_AS(itemp->nextp(), ConsDynArrayItem)) {
+            AstConst* const valuep = VN_CAST(itemp->valuep(), Const);
+            if (!valuep) return;  // Might be an array with multiple elements
+            if (index--) continue;
+            AstConst* const newp = valuep->cloneTree(false);
+            nodep->replaceWithKeepDType(newp);
+            VL_DO_DANGLING(pushDeletep(nodep), nodep);
+            return;
+        }
+    }
     void visit(AstQueueSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
     void visit(AstWildcardSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
 
