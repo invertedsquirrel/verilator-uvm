@@ -285,17 +285,14 @@ static const char* assertPassOnQuery(bool vacuous) {
 }
 
 static AstNodeExpr* assertOnCond(FileLine* flp, VAssertType type,
-                                 VAssertDirectiveType directiveType) {
+                                 VAssertDirectiveType directiveType, AstVar* sitep) {
     if (!v3Global.opt.assertOn()) { return new AstConst{flp, AstConst::BitFalse{}}; }
-    return new AstCExpr{flp, AstCExpr::Pure{},
-                        V3AssertCommon::assertCtlGetCall("ASSERT_CTL_ON", type, directiveType), 1};
+    return V3AssertCommon::newAssertCtlGet(flp, "ASSERT_CTL_ON", type, directiveType, sitep);
 }
 
 static AstNodeExpr* assertKillGet(FileLine* flp, VAssertType type,
-                                  VAssertDirectiveType directiveType) {
-    return new AstCExpr{flp, AstCExpr::Pure{},
-                        V3AssertCommon::assertCtlGetCall("ASSERT_CTL_KILL", type, directiveType),
-                        32};
+                                  VAssertDirectiveType directiveType, AstVar* sitep) {
+    return V3AssertCommon::newAssertCtlGet(flp, "ASSERT_CTL_KILL", type, directiveType, sitep, 32);
 }
 
 static string assertActionControlPrefix(VAssertDirectiveType directiveType) {
@@ -309,19 +306,17 @@ static string assertActionControlPrefix(VAssertDirectiveType directiveType) {
 }
 
 static AstNodeExpr* assertPassOnCond(FileLine* flp, VAssertType type,
-                                     VAssertDirectiveType directiveType, bool vacuous) {
-    return new AstCExpr{
-        flp, AstCExpr::Pure{},
-        assertActionControlPrefix(directiveType)
-            + V3AssertCommon::assertCtlGetCall(assertPassOnQuery(vacuous), type, directiveType)
-            + "))"s,
-        1};
+                                     VAssertDirectiveType directiveType, bool vacuous,
+                                     AstVar* sitep) {
+    return V3AssertCommon::newAssertCtlGet(flp, assertPassOnQuery(vacuous), type, directiveType,
+                                           sitep, 1, assertActionControlPrefix(directiveType),
+                                           "))");
 }
 
 static AstIf* newPassOnIf(FileLine* flp, AstNodeExpr* firep, AstNodeStmt* bodyp, VAssertType type,
-                          VAssertDirectiveType directiveType, bool vacuous) {
+                          VAssertDirectiveType directiveType, bool vacuous, AstVar* sitep) {
     AstNodeExpr* const condp
-        = new AstLogAnd{flp, firep, assertPassOnCond(flp, type, directiveType, vacuous)};
+        = new AstLogAnd{flp, firep, assertPassOnCond(flp, type, directiveType, vacuous, sitep)};
     AstIf* const ifp = new AstIf{flp, condp, bodyp};
     ifp->isBoundsCheck(true);
     ifp->user1(true);
@@ -1800,6 +1795,8 @@ static bool countsMatches(const AstNodeCoverOrAssert* assertp) {
 class SvaNfaLowering final {
     AstNodeModule* const m_modp;  // Module to add state vars and always blocks to
     AstNodeDType* const m_u32DTypep;  // Shared unsigned counter dtype
+    const bool m_scopedCtl;  // Design has scoped assertion controls
+    AstVar* m_sitep = nullptr;  // Handle of control state of current assertion, if has its own
     V3UniqueNames m_names{"__Vnfa"};  // Unique names for generated variables
     size_t m_statDelayRingEdgeVisits = 0;  // Delay-ring incoming edges visited
     size_t m_statLinkEdgeVisits = 0;  // Incoming edges visited while resolving Links
@@ -1816,6 +1813,7 @@ class SvaNfaLowering final {
         VAssertType assertType;  // Assertion type for control tasks
         VAssertDirectiveType directiveType;  // Directive type for control tasks
         AstVar* killVarp;  // Last observed kill generation
+        AstVar* sitep;  // Handle of the assertion's control state, if it has its own
         SvaGraph& graph;  // NFA graph
     };
 
@@ -1888,7 +1886,7 @@ class SvaNfaLowering final {
     }
     static AstNodeExpr* killActive(LowerCtx& c) {
         return new AstNeq{c.flp, new AstVarRef{c.flp, c.killVarp, VAccess::READ},
-                          assertKillGet(c.flp, c.assertType, c.directiveType)};
+                          assertKillGet(c.flp, c.assertType, c.directiveType, c.sitep)};
     }
     static AstNodeExpr* notKillActive(LowerCtx& c) { return new AstLogNot{c.flp, killActive(c)}; }
     static AstNodeExpr* gateNotKill(LowerCtx& c, AstNodeExpr* exprp) {
@@ -2221,7 +2219,7 @@ class SvaNfaLowering final {
     void emitKillAckNba(LowerCtx& c) {
         AstAssignDly* const ackp
             = new AstAssignDly{c.flp, new AstVarRef{c.flp, c.killVarp, VAccess::WRITE},
-                               assertKillGet(c.flp, c.assertType, c.directiveType)};
+                               assertKillGet(c.flp, c.assertType, c.directiveType, c.sitep)};
         m_modp->addStmtsp(
             newAssertAlways(c.flp, VAlwaysKwd::ALWAYS, c.senTreep->cloneTree(false), ackp));
     }
@@ -2672,9 +2670,10 @@ public:
         return resultExprp;
     }
 
-    explicit SvaNfaLowering(AstNodeModule* modp)
+    SvaNfaLowering(AstNodeModule* modp, bool scopedCtl)
         : m_modp{modp}
-        , m_u32DTypep{modp->findBasicDType(VBasicDTypeKwd::UINT32)} {}
+        , m_u32DTypep{modp->findBasicDType(VBasicDTypeKwd::UINT32)}
+        , m_scopedCtl{scopedCtl} {}
     ~SvaNfaLowering() {
         V3Stats::addStatSum("Assertions, NFA delay ring edge visits", m_statDelayRingEdgeVisits);
         V3Stats::addStatSum("Assertions, NFA link edge visits", m_statLinkEdgeVisits);
@@ -2683,6 +2682,8 @@ public:
 
     // Lower NFA graph to synthesizable AstAlways blocks and raw result signals.
     // Links are combinational; Edges are registered (NBA).
+    // Handle of the control state of the last lowered assertion, or nullptr if it has none
+    AstVar* sitep() const { return m_sitep; }
     SignalSet lower(AstNodeCoverOrAssert* const assertp, SvaGraph& graph,
                     AstSenTree* const senTreep, AstNodeExpr* const matchCondp,
                     AstNodeExpr* const disableExprp, const bool needThreadFailCount,
@@ -2698,6 +2699,9 @@ public:
             = isSeqEvent ? VAssertDirectiveType{VAssertDirectiveType::INTERNAL}
                          : assertp->directive();
         const std::string baseName = m_names.get("");
+        m_sitep = m_scopedCtl && !isSeqEvent && v3Global.opt.assertOn() && !VN_IS(m_modp, Class)
+                      ? V3AssertCommon::newAssertSite(assertp, m_modp, baseName + "__site")
+                      : nullptr;
 
         // Number vertices with sequential colors for array indexing.
         int N = 0;
@@ -2838,13 +2842,13 @@ public:
         }
 
         // Build lowering context for phase sub-functions.
-        LowerCtx c{flp,        senTreep,      disableExprp, matchCondp,
-                   assertType, directiveType, killVarp,     graph};
+        LowerCtx c{flp,           senTreep, disableExprp, matchCondp, assertType,
+                   directiveType, killVarp, m_sitep,      graph};
 
         // Phase 1: Resolve combinational Links.
         AstNodeExpr* const triggerExprp
             = isSeqEvent ? new AstConst{flp, AstConst::BitTrue{}}
-                         : assertOnCond(flp, assertp->userType(), assertp->directive());
+                         : assertOnCond(flp, assertp->userType(), assertp->directive(), m_sitep);
         resolveLinks(c, triggerExprp, countMatches);
         VL_DO_DANGLING(triggerExprp->deleteTree(), triggerExprp);
 
@@ -2918,6 +2922,7 @@ class AssertNfaVisitor final : public VNVisitor {
     AstClocking* m_defaultClockingp = nullptr;  // Default clocking
     AstDefaultDisable* m_defaultDisablep = nullptr;  // Default disable iff
     SvaNfaLowering* m_loweringp = nullptr;  // NFA-to-hardware lowering engine
+    const bool m_scopedCtl;  // Design has scoped assertion controls
     AstSenTree* m_sampledValueClockp = nullptr;  // Inherited clock during scoped attachment
     V3UniqueNames m_propTempNames{"__VnfaSampled"};  // Hoisted $sampled(propp) temps
     V3UniqueNames m_failCountNames{"__VnfaRemainingFailCount"};  // Fail replay counter names
@@ -3014,7 +3019,7 @@ class AssertNfaVisitor final : public VNVisitor {
     }
 
     static void splitImplicationPassActions(AstAssert* assertp, const PropertyParts& parts,
-                                            AstNodeExpr* nonvacuousMatchp) {
+                                            AstNodeExpr* nonvacuousMatchp, AstVar* sitep) {
         FileLine* const flp = assertp->fileline();
 
         AstNodeStmt* const passsp = assertp->passsp()->unlinkFrBackWithNext();
@@ -3024,12 +3029,12 @@ class AssertNfaVisitor final : public VNVisitor {
             AstNodeExpr* const vacuousp = new AstLogNot{flp, sampledClone(parts.triggerExprp)};
             AstNodeStmt* const vacuousBodyp = passsp->cloneTree(false);
             splitsp = newPassOnIf(flp, vacuousp, vacuousBodyp, assertp->userType(),
-                                  assertp->directive(), /*vacuous=*/true);
+                                  assertp->directive(), /*vacuous=*/true, sitep);
         }
 
         AstIf* const nonvacuousp
             = newPassOnIf(flp, nonvacuousMatchp, passsp, assertp->userType(), assertp->directive(),
-                          /*vacuous=*/false);
+                          /*vacuous=*/false, sitep);
         splitsp = AstNode::addNextNull<AstNodeStmt>(splitsp, nonvacuousp);
         assertp->addPasssp(splitsp);
     }
@@ -3162,7 +3167,7 @@ class AssertNfaVisitor final : public VNVisitor {
         }
 
         if (splitsImplicationPasssp(assertp, parts)) {
-            splitImplicationPassActions(assertAssertp, parts, matchp);
+            splitImplicationPassActions(assertAssertp, parts, matchp, m_loweringp->sitep());
         } else {
             attachActionHandlers(assertAssertp, matchp, threadFailCountp);
         }
@@ -3453,7 +3458,7 @@ class AssertNfaVisitor final : public VNVisitor {
         // A class nested in a module is in the scope of the module's default clocking
         if (!VN_IS(nodep, Class)) m_defaultClockingp = nullptr;
         m_defaultDisablep = nodep->defaultDisablep();
-        SvaNfaLowering lowering{nodep};
+        SvaNfaLowering lowering{nodep, m_scopedCtl};
         m_loweringp = &lowering;
         iterateChildren(nodep);
     }
@@ -3482,7 +3487,10 @@ class AssertNfaVisitor final : public VNVisitor {
     void visit(AstNode* nodep) override { iterateChildren(nodep); }
 
 public:
-    explicit AssertNfaVisitor(AstNetlist* nodep) { iterate(nodep); }
+    explicit AssertNfaVisitor(AstNetlist* nodep)
+        : m_scopedCtl{V3AssertCommon::hasScopedAssertCtl(nodep)} {
+        iterate(nodep);
+    }
 };
 
 //######################################################################

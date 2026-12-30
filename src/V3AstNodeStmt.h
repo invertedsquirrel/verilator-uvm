@@ -234,7 +234,8 @@ class AstAssertCtl final : public AstNodeStmt {
     VAssertCtlType m_ctlType;  // $assert keyword type (control_type)
     VAssertType m_assertTypes;  // Types of assertions affected
     VAssertDirectiveType m_directiveTypes;  // Types of directives affected
-    const bool m_scoped;  // An unsupported scope list was supplied
+    std::vector<std::string> m_items;  // Hierarchical names of scopes or assertions affected
+    bool m_itemsUnsup = false;  // Scope list has an unsupported expression
 
 public:
     AstAssertCtl(FileLine* fl, VAssertCtlType ctlType, uint32_t assertType, uint32_t directiveType,
@@ -256,7 +257,9 @@ public:
     void directiveTypes(VAssertDirectiveType types) { m_directiveTypes = types; }
     void dump(std::ostream& str = std::cout) const override;
     void dumpJson(std::ostream& str = std::cout) const override;
-    bool scoped() const { return m_scoped; }
+    bool scoped() const { return m_itemsUnsup || !m_items.empty(); }
+    bool itemsUnsup() const { return m_itemsUnsup; }
+    const std::vector<std::string>& items() const { return m_items; }
 };
 class AstBreak final : public AstNodeStmt {
 public:

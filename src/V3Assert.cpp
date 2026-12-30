@@ -19,6 +19,7 @@
 #include "V3Assert.h"
 
 #include "V3Const.h"
+#include "V3File.h"
 #include "V3Stats.h"
 #include "V3Task.h"
 #include "V3UniqueNames.h"
@@ -115,12 +116,53 @@ void V3AssertCommon::collectDefaultDisable(AstNetlist* nodep) {
     { DefaultDisablePropagateVisitor{nodep}; }
 }
 
-string V3AssertCommon::assertCtlGetCall(const char* query, VAssertType type,
-                                        VAssertDirectiveType directiveType) {
+AstCExpr* V3AssertCommon::newAssertCtlGet(FileLine* flp, const char* query, VAssertType type,
+                                          VAssertDirectiveType directiveType, AstVar* sitep,
+                                          int width, const string& prefix, const string& suffix) {
     // Template arguments let the runtime build the type/directive mask at C++ compile time.
     // Parenthesized, so the template comma cannot split an argument of an emitted macro.
-    return "(vlSymsp->_vm_contextp__->assertCtlGet<"s + std::to_string(type) + ", "s
-           + std::to_string(directiveType) + ">(VerilatedAssertCtlQuery::"s + query + "))"s;
+    const string call = prefix + "(vlSymsp->_vm_contextp__->assertCtlGet<"s + std::to_string(type)
+                        + ", "s + std::to_string(directiveType) + ">(VerilatedAssertCtlQuery::"s
+                        + query;
+    if (!sitep) return new AstCExpr{flp, AstCExpr::Pure{}, call + "))"s + suffix, width};
+    AstCExpr* const newp = new AstCExpr{flp, AstCExpr::Pure{}, call + ", "s, width};
+    newp->add(new AstVarRef{flp, sitep, VAccess::READ});
+    newp->add("))"s + suffix);
+    return newp;
+}
+
+bool V3AssertCommon::hasScopedAssertCtl(AstNetlist* nodep) {
+    if (!v3Global.opt.assertOn() && !v3Global.opt.assertCase()) return false;
+    return nodep->exists([](const AstAssertCtl* ctlp) { return !ctlp->items().empty(); });
+}
+
+AstVar* V3AssertCommon::newAssertSite(const AstNode* nodep, AstNodeModule* modp,
+                                      const string& name) {
+    FileLine* const flp = nodep->fileline();
+    // Path from the module down to the assertion
+    string path;
+    for (const AstNode* abovep = nodep; abovep && abovep != modp; abovep = abovep->aboveLoopp()) {
+        if (!VN_IS(abovep, NodeBlock) && !VN_IS(abovep, GenBlock) && !VN_IS(abovep, NodeFTask)) {
+            continue;
+        }
+        if (!abovep->name().empty()) path = "." + abovep->prettyName() + path;
+    }
+    path = VString::replaceSubstr(path, "%", "%%");
+    // A chandle, so it is null until initialized
+    AstVar* const varp = new AstVar{flp, VVarType::MODULETEMP, name,
+                                    modp->findBasicDType(VBasicDTypeKwd::CHANDLE)};
+    varp->lifetime(VLifetime::STATIC_EXPLICIT);
+    varp->isInternal(true);
+    modp->addStmtsp(varp);
+    AstSFormatF* const pathp = new AstSFormatF{flp, "%m" + path, false, nullptr};
+    pathp->scopeNamep(new AstScopeName{flp, true});
+    AstCExpr* const newp = new AstCExpr{flp, "vlSymsp->_vm_contextp__->assertSiteNew("};
+    newp->add(pathp);
+    newp->add(")");
+    newp->dtypeFrom(varp);
+    modp->addStmtsp(new AstInitialStatic{
+        flp, new AstAssign{flp, new AstVarRef{flp, varp, VAccess::WRITE}, newp}});
+    return varp;
 }
 
 bool V3AssertCommon::checkSvaValueLimit(AstNode* nodep, const AstConst* constp, const char* what) {
@@ -492,6 +534,9 @@ class AssertVisitor final : public VNVisitor {
     AstFinal* m_finalp = nullptr;  // Current final block
     VDouble0 m_statLiftedCaseExprs;  // Count of purified case expressions
     AstNodeFTask* m_ftaskp = nullptr;  // Current function/task
+    const bool m_scopedCtl;  // Design has scoped assertion controls
+    AstVar* m_sitep = nullptr;  // Handle of control state of current assertion, if has its own
+    V3UniqueNames m_siteNames{"__VassertSite"};  // Unique names for m_sitep
     V3UniqueNames m_caseTempNames{"__VCase"};  // Unique names for case temporaries
     V3UniqueNames m_handleNames{"__VpastHandle"};  // Unique names for $past handle temporaries
     V3UniqueNames m_matchCountNames{"__VnfaRemainingMatchCount"};  // Match replay counter names
@@ -513,13 +558,17 @@ class AssertVisitor final : public VNVisitor {
             = {"ASSERT_CTL_PASS_ON_NONVACUOUS", "ASSERT_CTL_PASS_ON_VACUOUS"};
         return queries[vacuous];
     }
-    static AstNodeExpr* assertCtlOnCond(FileLine* fl, VAssertType type,
-                                        VAssertDirectiveType directiveType) {
-        return new AstCExpr{fl, AstCExpr::Pure{},
-                            V3AssertCommon::assertCtlGetCall("ASSERT_CTL_ON", type, directiveType),
-                            1};
+    // Return the variable with the control state of an assertion, if it needs its own state
+    AstVar* newSitep(const AstNode* nodep) {
+        // An object has no hierarchical name
+        if (!m_scopedCtl || VN_IS(m_modp, Class)) return nullptr;
+        return V3AssertCommon::newAssertSite(nodep, m_modp, m_siteNames.get(nodep));
     }
-    static AstNodeExpr* violationOnCond(FileLine* fl, VAssertType type) {
+    AstNodeExpr* assertCtlOnCond(FileLine* fl, VAssertType type,
+                                 VAssertDirectiveType directiveType) const {
+        return V3AssertCommon::newAssertCtlGet(fl, "ASSERT_CTL_ON", type, directiveType, m_sitep);
+    }
+    AstNodeExpr* violationOnCond(FileLine* fl, VAssertType type) const {
         // Violation reports are enabled per assertion_type, sharing the ASSERT directive bit
         // (IEEE 1800-2023 20.11). The INTERNAL type is only turned off globally.
         if (type == VAssertType::INTERNAL) {
@@ -527,8 +576,8 @@ class AssertVisitor final : public VNVisitor {
         }
         return assertCtlOnCond(fl, type, VAssertDirectiveType::ASSERT);
     }
-    static AstNodeExpr* assertOnCond(FileLine* fl, VAssertType type,
-                                     VAssertDirectiveType directiveType) {
+    AstNodeExpr* assertOnCond(FileLine* fl, VAssertType type,
+                              VAssertDirectiveType directiveType) const {
         // cppcheck-suppress missingReturn
         switch (directiveType) {
         case VAssertDirectiveType::INTRINSIC: return new AstConst{fl, AstConst::BitTrue{}};
@@ -566,21 +615,19 @@ class AssertVisitor final : public VNVisitor {
                    | static_cast<int>(VAssertDirectiveType::COVER)
                    | static_cast<int>(VAssertDirectiveType::ASSUME)));
     }
-    static AstNodeExpr* assertPassOnCond(FileLine* fl, VAssertType type,
-                                         VAssertDirectiveType directiveType, bool vacuous) {
+    AstNodeExpr* assertPassOnCond(FileLine* fl, VAssertType type,
+                                  VAssertDirectiveType directiveType, bool vacuous) const {
         if (!isControlled(directiveType)) return new AstConst{fl, AstConst::BitTrue{}};
         if (!v3Global.opt.assertOn()) return new AstConst{fl, AstConst::BitFalse{}};
-        return new AstCExpr{
-            fl, AstCExpr::Pure{},
-            V3AssertCommon::assertCtlGetCall(assertPassOnQuery(vacuous), type, directiveType), 1};
+        return V3AssertCommon::newAssertCtlGet(fl, assertPassOnQuery(vacuous), type, directiveType,
+                                               m_sitep);
     }
-    static AstNodeExpr* assertFailOnCond(FileLine* fl, VAssertType type,
-                                         VAssertDirectiveType directiveType) {
+    AstNodeExpr* assertFailOnCond(FileLine* fl, VAssertType type,
+                                  VAssertDirectiveType directiveType) const {
         if (!isControlled(directiveType)) return new AstConst{fl, AstConst::BitTrue{}};
         if (!v3Global.opt.assertOn()) return new AstConst{fl, AstConst::BitFalse{}};
-        return new AstCExpr{
-            fl, AstCExpr::Pure{},
-            V3AssertCommon::assertCtlGetCall("ASSERT_CTL_FAIL_ON", type, directiveType), 1};
+        return V3AssertCommon::newAssertCtlGet(fl, "ASSERT_CTL_FAIL_ON", type, directiveType,
+                                               m_sitep);
     }
     string assertDisplayMessage(const AstNode* nodep, const string& prefix, const string& message,
                                 VDisplayType severity) {
@@ -727,8 +774,8 @@ class AssertVisitor final : public VNVisitor {
             snapshotObservedExpr(argp ? argp->exprp() : exprp, queuesp);
         }
     }
-    static AstIf* newIfAssertOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
-                                VAssertType type = VAssertType::INTERNAL) {
+    AstIf* newIfAssertOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
+                         VAssertType type = VAssertType::INTERNAL) const {
         // Add an internal if to check assertions are on.
         // Don't make this an AND term, as it's unlikely to need to test this.
         FileLine* const fl = bodyp->fileline();
@@ -739,8 +786,8 @@ class AssertVisitor final : public VNVisitor {
         newp->user2(true);  // Mark as an assertOn() check
         return newp;
     }
-    static AstNodeStmt* newIfAssertPassOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
-                                          VAssertType type, bool vacuous) {
+    AstNodeStmt* newIfAssertPassOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
+                                   VAssertType type, bool vacuous) const {
         // Add an internal if to check assertion passOn is enabled.
         // Don't make this an AND term, as it's unlikely to need to test this.
         FileLine* const fl = bodyp->fileline();
@@ -751,8 +798,8 @@ class AssertVisitor final : public VNVisitor {
         newp->user2(true);  // Mark as an assertOn() check
         return newp;
     }
-    static AstNodeStmt* newIfAssertFailOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
-                                          VAssertType type) {
+    AstNodeStmt* newIfAssertFailOn(AstNodeStmt* bodyp, VAssertDirectiveType directiveType,
+                                   VAssertType type) const {
         // Add an internal if to check assertion failOn is enabled.
         // Don't make this an AND term, as it's unlikely to need to test this.
         FileLine* const fl = bodyp->fileline();
@@ -1017,6 +1064,9 @@ class AssertVisitor final : public VNVisitor {
 
     void visitAssertionIterate(AstNodeCoverOrAssert* nodep, AstNodeStmt* failsp) {
         FileLine* const flp = nodep->fileline();
+        VL_RESTORER(m_sitep);
+        m_sitep = v3Global.opt.assertOn() && !VN_IS(nodep, AssertIntrinsic) ? newSitep(nodep)
+                                                                            : nullptr;
         const bool obsDeferred = nodep->userType() == VAssertType::OBSERVED_DEFERRED_IMMEDIATE;
         if (obsDeferred && (!v3Global.opt.timing().isSetTrue() || m_ftaskp || m_inSpawnedFork)) {
             if (v3Global.opt.timing().isSetFalse()) {
@@ -1235,6 +1285,8 @@ class AssertVisitor final : public VNVisitor {
     void visit(AstIf* nodep) override {
         if (!nodep->user1SetOnce()) {
             if (nodep->uniquePragma() || nodep->unique0Pragma()) {
+                VL_RESTORER(m_sitep);
+                m_sitep = v3Global.opt.assertOn() ? newSitep(nodep) : nullptr;
                 const AstIf* ifp = nodep;
                 AstNodeExpr* propp = nullptr;
                 bool hasDefaultElse = false;
@@ -1393,6 +1445,12 @@ class AssertVisitor final : public VNVisitor {
             }
             const AstNodeDType* exprDtypep = nodep->exprp()->dtypep()->skipRefp();
 
+            VL_RESTORER(m_sitep);
+            m_sitep = v3Global.opt.assertCase()
+                              && (nodep->priorityPragma() || nodep->uniquePragma()
+                                  || nodep->unique0Pragma())
+                          ? newSitep(nodep)
+                          : nullptr;
             VAssertType assertType = VAssertType::INTERNAL;
             if (nodep->priorityPragma()) {
                 assertType = VAssertType::PRIORITY;
@@ -1798,8 +1856,12 @@ class AssertVisitor final : public VNVisitor {
                                "Unsupported: assertion control level other than zero");
             }
         }
-        if (nodep->scoped()) {
-            nodep->v3warn(E_UNSUPPORTED, "Unsupported: scoped assertion control");
+        if (nodep->itemsUnsup()) {
+            nodep->v3warn(E_UNSUPPORTED,
+                          "Unsupported: assertion control of other than a hierarchical name");
+        }
+        if (nodep->scoped() && v3Global.opt.savable()) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: scoped assertion control with --savable");
         }
 
         if (!nodep->assertTypesp()) {
@@ -1842,16 +1904,33 @@ class AssertVisitor final : public VNVisitor {
 
         FileLine* const fl = nodep->fileline();
         UINFO(9, "Generating assertctl for a module: " << m_modp);
-        AstCStmt* const newp = new AstCStmt{fl};
-        newp->add("vlSymsp->_vm_contextp__->assertCtl(");
-        newp->add(nodep->controlTypep()->unlinkFrBack());
-        newp->add(", ");
-        if (nodep->assertTypesp()) {
-            newp->add(nodep->assertTypesp()->unlinkFrBack());
-        } else {
-            newp->add(std::to_string(ALL_ASSERT_TYPES));
+        const auto newCtlp = [&](const string& item) {
+            AstCStmt* const newp = new AstCStmt{fl};
+            newp->add("vlSymsp->_vm_contextp__->assertCtl"s + (item.empty() ? "" : "Scoped")
+                      + "(");
+            newp->add(nodep->controlTypep()->cloneTree(false));
+            newp->add(", ");
+            if (nodep->assertTypesp()) {
+                newp->add(nodep->assertTypesp()->cloneTree(false));
+            } else {
+                newp->add(std::to_string(ALL_ASSERT_TYPES));
+            }
+            newp->add(", " + std::to_string(nodep->directiveTypes()));
+            if (!item.empty()) {
+                AstSFormatF* const callerp = new AstSFormatF{fl, "%m", false, nullptr};
+                callerp->scopeNamep(new AstScopeName{fl, true});
+                newp->add(", ");
+                newp->add(callerp);
+                newp->add(", \"" + V3OutFormatter::quoteNameControls(item) + "\"s");
+            }
+            newp->add(");\n");
+            return newp;
+        };
+        AstCStmt* newp = nullptr;
+        for (const string& item : nodep->items()) {
+            newp = AstNode::addNextNull(newp, newCtlp(item));
         }
-        newp->add(", " + std::to_string(nodep->directiveTypes()) + ");\n");
+        if (!newp) newp = newCtlp("");
         nodep->replaceWith(newp);
         VL_DO_DANGLING(pushDeletep(nodep), nodep);
     }
@@ -1963,7 +2042,10 @@ class AssertVisitor final : public VNVisitor {
 
 public:
     // CONSTRUCTORS
-    explicit AssertVisitor(AstNetlist* nodep) { iterate(nodep); }
+    explicit AssertVisitor(AstNetlist* nodep)
+        : m_scopedCtl{V3AssertCommon::hasScopedAssertCtl(nodep)} {
+        iterate(nodep);
+    }
     ~AssertVisitor() override {
         V3Stats::addStat("Assertions, assert non-immediate statements", m_statAsNotImm);
         V3Stats::addStat("Assertions, assert immediate statements", m_statAsImm);
