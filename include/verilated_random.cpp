@@ -45,6 +45,9 @@
 //   (per-element ranges aren't power-of-2 boundaries) and use the XOR rounds.
 #define _VL_SOLVER_HASH_LEN 1
 #define _VL_SOLVER_HASH_LEN_TOTAL 4
+// Most bits that an XOR hash constraint samples. Solvers get very slow on an XOR of tens of
+// thousands of bits, e.g. of all elements of a large array. Fewer bits reduce the diversity.
+#define _VL_SOLVER_HASH_BITS_MAX 1024
 
 // clang-format off
 #if defined(__unix__) || defined(__unix) || (defined(__APPLE__) && defined(__MACH__))
@@ -885,7 +888,7 @@ void VlRandomizer::randomConstraint(std::ostream& os, VlRNG& rngr, int bits,
     if (bits > 1) os << " (concat";
     for (int i = 0; i < bits; ++i) {
         IData varBitsLeft = varBits;
-        IData varBitsWant = (varBits + 1) / 2;
+        IData varBitsWant = std::min((varBits + 1) / 2, _VL_SOLVER_HASH_BITS_MAX);
         if (varBits > 2) os << " (bvxor";
         for (const auto& varp : vars) {  // LCOV_EXCL_BR_LINE - reservoir-sampling below
                                          // always forces its last pick before exhausting vars
@@ -1425,11 +1428,15 @@ int VlRandomizer::bsat(VlSolverSession& sess, size_t bound, std::vector<Witness>
 }
 
 // Each equation selects a random subset of bits by a coin-flip for each bit, and then sets the XOR
-// of those bits to a random value.
+// of those bits to a random value. With many bits the coin is biased to select about
+// _VL_SOLVER_HASH_BITS_MAX of them.
 void VlRandomizer::unigenXors(std::iostream& solver, VlRNG& rngr, int bits) {
     if (bits <= 0) return;  // 0 hash constraints == no extra assertion needed at all
     std::vector<bool> target(bits);
     for (int k = 0; k < bits; ++k) target[k] = VL_RANDOM_RNG_I(rngr) & 1;
+    IData varBits = 0;
+    for (const auto& var : m_vars) varBits += var.second->totalWidth();
+    const bool sparse = varBits > 2 * _VL_SOLVER_HASH_BITS_MAX;
 
     solver << "(assert ";
     solver << "(= #b";
@@ -1442,7 +1449,10 @@ void VlRandomizer::unigenXors(std::iostream& solver, VlRNG& rngr, int bits) {
         solver << " (bvxor #b0";
         for (const auto& var : m_vars) {
             for (int j = 0; j < var.second->totalWidth(); ++j) {
-                if (VL_RANDOM_RNG_I(rngr) & 1) var.second->emitExtract(solver, j);
+                const IData rnd = VL_RANDOM_RNG_I(rngr);
+                if (sparse ? (rnd % varBits) < _VL_SOLVER_HASH_BITS_MAX : (rnd & 1)) {
+                    var.second->emitExtract(solver, j);
+                }
             }
         }
         solver << ')';
