@@ -3826,6 +3826,9 @@ class ConstVisitor final : public VNVisitor {
         if (!bdtypep) return;
         if (!bdtypep->isZeroInit()) return;
         AstConst* const newp = new AstConst{nodep->fileline(), V3Number{nodep, bdtypep}};
+        // After V3Clean the width may be over widthMin, which AstConst takes as unsized, with
+        // a widthMin of 1. Keep the variable's widthMin, so all of its words are cleared.
+        newp->dtypeFrom(nodep);
         UINFO(9, "CRESET(0) => CONST(0) " << nodep);
         nodep->replaceWith(newp);
         VL_DO_DANGLING(pushDeletep(nodep), nodep);
