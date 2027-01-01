@@ -127,8 +127,9 @@ bool CfgGraph::containsLoop() const {
         const CfgBlock& current = static_cast<const CfgBlock&>(vtx);
         for (const V3GraphEdge& edge : current.outEdges()) {
             const CfgBlock& successor = *static_cast<const CfgBlock*>(edge.top());
-            // IDs are the reverse post-order numbering, so easy to check for a back-edge
-            if (successor.id() < current.id()) return true;
+            // IDs are the reverse post-order numbering, so easy to check for a back-edge.
+            // A block can also be its own successor, e.g. the body of a 'do ... while'.
+            if (successor.id() <= current.id()) return true;
         }
     }
     return false;
