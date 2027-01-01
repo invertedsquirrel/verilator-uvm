@@ -1,0 +1,32 @@
+%Error: t/t_func_ref_equiv_bad.v:19:9: Ref argument requires matching types; port 'r' requires 'int' but connection is 'int'.
+                                     : ... note: In instance 't'
+   19 |     set(sign);   
+      |         ^~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_func_ref_equiv_bad.v:20:9: Ref argument requires matching types; port 'r' requires 'int' but connection is 'logic[31:0]'.
+                                     : ... note: In instance 't'
+   20 |     set(fourstate);   
+      |         ^~~~~~~~~
+%Error: t/t_func_ref_equiv_bad.v:21:9: Ref argument requires matching types; port 'r' requires 'int' but connection is 'bit[30:0]'.
+                                     : ... note: In instance 't'
+   21 |     set(narrow);   
+      |         ^~~~~~
+%Warning-WIDTHEXPAND: t/t_func_ref_equiv_bad.v:21:5: Operator TASKREF 'set' expects 32 bits on the Function Argument, but Function Argument's VARREF 'narrow' generates 31 bits.
+                                                   : ... note: In instance 't'
+   21 |     set(narrow);   
+      |     ^~~
+                      ... For warning description see https://verilator.org/warn/WIDTHEXPAND?v=latest
+                      ... Use "/* verilator lint_off WIDTHEXPAND */" and lint_on around source to disable this message.
+%Error-ENUMVALUE: t/t_func_ref_equiv_bad.v:22:9: Implicit conversion to enum 'enum t.en_t' from 'int' (IEEE 1800-2023 6.19.3)
+                                               : ... note: In instance 't'
+                                               : ... Suggest use enum's mnemonic, or static cast
+   22 |     set(en);   
+      |         ^~
+                  t/t_func_ref_equiv_bad.v:10:35: ... Source data type: 'int'
+   10 |   function automatic void set(ref int unsigned r);
+      |                                   ^~~
+                  t/t_func_ref_equiv_bad.v:8:11: ... Target enum data type: 'enum t.en_t'
+    8 |   typedef enum int unsigned {A, B} en_t;
+      |           ^~~~
+                  ... For error description see https://verilator.org/warn/ENUMVALUE?v=latest
+%Error: Exiting due to
