@@ -1187,6 +1187,16 @@ class WidthVisitor final : public VNVisitor {
             nodep->dtypeSetString();
         }
     }
+    static bool checkReplicateCount(const AstNode* nodep, const AstConst* constp) {
+        if (constp->num().isFourState()
+            || (constp->dtypep()->isSigned() && constp->num().isNegative())) {
+            nodep->v3error("Replication value of < 0 or X/Z not legal"
+                           " (IEEE 1800-2023 11.4.12.1): "
+                           << constp->prettyNameQ());
+            return false;
+        }
+        return true;
+    }
     void visit(AstReplicate* nodep) override {
         // IEEE-2012 Table 11-21:
         //   LHS, RHS is self-determined
@@ -1194,25 +1204,42 @@ class WidthVisitor final : public VNVisitor {
         assertAtExpr(nodep);
         if (m_vup->prelim()) {
             iterateCheckSizedSelf(nodep, "RHS", nodep->countp(), SELF, BOTH);
+
+            AstNodeDType* const vdtypep = m_vup->dtypeNullSkipRefp();
+            const bool toArray = VN_IS(vdtypep, QueueDType) || VN_IS(vdtypep, DynArrayDType)
+                                 || VN_IS(vdtypep, UnpackArrayDType);
+            if (!toArray) {
+                const bool toString = vdtypep && vdtypep->isString();
+                if (toString) {
+                    iterateCheckString(nodep, "LHS", nodep->srcp(), BOTH);
+                } else {
+                    iterateCheckIntegralSelf(nodep, "LHS", nodep->srcp(), SELF, BOTH);
+                }
+                if (toString || nodep->srcp()->isString()) {
+                    // The multiplier may be non-constant (IEEE 1800-2023 11.4.12.2)
+                    V3Const::constifyEdit(nodep->countp());  // countp may change
+                    if (const AstConst* const constp = VN_CAST(nodep->countp(), Const)) {
+                        checkReplicateCount(nodep, constp);
+                    }
+                    AstNode* const newp
+                        = new AstReplicateN{nodep->fileline(), nodep->srcp()->unlinkFrBack(),
+                                            nodep->countp()->unlinkFrBack()};
+                    nodep->replaceWith(newp);
+                    VL_DO_DANGLING(pushDeletep(nodep), nodep);
+                    return;
+                }
+            }
+
             V3Const::constifyParamsNoWarnEdit(nodep->countp());  // rhsp may change
 
             int32_t times = 1;  // IEEE replicate value is integral
 
             const AstConst* const constp = VN_CAST(nodep->countp(), Const);
             if (constp) {
-                if (constp->num().isFourState()
-                    || (constp->dtypep()->isSigned() && constp->num().isNegative())) {
-                    nodep->v3error("Replication value of < 0 or X/Z not legal"
-                                   " (IEEE 1800-2023 11.4.12.1): "
-                                   << constp->prettyNameQ());
-                } else {
-                    times = constp->toSInt();
-                }
+                if (checkReplicateCount(nodep, constp)) times = constp->toSInt();
             }
 
-            AstNodeDType* const vdtypep = m_vup->dtypeNullSkipRefp();
-            if (VN_IS(vdtypep, QueueDType) || VN_IS(vdtypep, DynArrayDType)
-                || VN_IS(vdtypep, UnpackArrayDType)) {
+            if (toArray) {
                 if (times != 1) {
                     nodep->v3warn(E_UNSUPPORTED, "Unsupported: Non-1 replication to form "
                                                      << vdtypep->prettyDTypeNameQ()
@@ -1241,32 +1268,17 @@ class WidthVisitor final : public VNVisitor {
                 nodep->v3warn(E_UNSUPPORTED, "Unsupported: Replication to form "
                                                  << vdtypep->prettyDTypeNameQ() << " data type");
             }
-            if (vdtypep && vdtypep->isString()) {
-                iterateCheckString(nodep, "LHS", nodep->srcp(), BOTH);
-            } else {
-                iterateCheckIntegralSelf(nodep, "LHS", nodep->srcp(), SELF, BOTH);
+            if (!constp) nodep->v3error("Replication value isn't a constant.");
+            if (times == 0
+                && !VN_IS(nodep->backp(), Concat)) {  // Concat Visitor will clean it up.
+                nodep->v3warn(ZEROREPL,
+                              "Replication value of 0 is only legal under a concatenation"
+                              " (IEEE 1800-2023 11.4.12.1)");
+                times = 1;  // Set to 1, so we can continue looking for errors
             }
-
-            if ((vdtypep && vdtypep->isString()) || nodep->srcp()->isString()) {
-                AstNode* const newp
-                    = new AstReplicateN{nodep->fileline(), nodep->srcp()->unlinkFrBack(),
-                                        nodep->countp()->unlinkFrBack()};
-                nodep->replaceWith(newp);
-                VL_DO_DANGLING(pushDeletep(nodep), nodep);
-                return;
-            } else {
-                if (!constp) nodep->v3error("Replication value isn't a constant.");
-                if (times == 0
-                    && !VN_IS(nodep->backp(), Concat)) {  // Concat Visitor will clean it up.
-                    nodep->v3warn(ZEROREPL,
-                                  "Replication value of 0 is only legal under a concatenation"
-                                  " (IEEE 1800-2023 11.4.12.1)");
-                    times = 1;  // Set to 1, so we can continue looking for errors
-                }
-                nodep->dtypeSetBitOrLogicUnsized(
-                    (nodep->srcp()->width() * times), (nodep->srcp()->widthMin() * times),
-                    VSigning::UNSIGNED, nodep->srcp()->isFourstateOrNoDtype());
-            }
+            nodep->dtypeSetBitOrLogicUnsized(
+                (nodep->srcp()->width() * times), (nodep->srcp()->widthMin() * times),
+                VSigning::UNSIGNED, nodep->srcp()->isFourstateOrNoDtype());
         }
         if (m_vup->final()) {
             if (!nodep->dtypep()->widthSized()) {
@@ -1282,7 +1294,7 @@ class WidthVisitor final : public VNVisitor {
         if (m_vup->prelim()) {
             iterateCheckString(nodep, "LHS", nodep->lhsp(), BOTH);
             iterateCheckSizedSelf(nodep, "RHS", nodep->rhsp(), SELF, BOTH);
-            V3Const::constifyParamsNoWarnEdit(nodep->rhsp());  // rhsp may change
+            V3Const::constifyEdit(nodep->rhsp());  // rhsp may change; may be non-constant
             nodep->dtypeSetString();
         }
         if (m_vup->final()) {
