@@ -547,10 +547,12 @@ public:
                             void>::type
     write_var(T& var, int width, const std::string& name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) != m_vars.end()) return;
+        std::shared_ptr<const VlRandomVar>& entryr = m_vars[name];
+        // A variable reached through rand class handles is registered on each randomize(),
+        // and moves when a handle is changed to another object (IEEE 1800-2023 18.4)
+        if (VL_LIKELY(entryr && entryr->rawDatap() == &var)) return;
         // TODO: make_unique once VlRandomizer is per-instance not per-ref
-        m_vars[name]
-            = std::make_shared<const VlRandomVar>(name, width, &var, dimension, randmodeIdx);
+        entryr = std::make_shared<const VlRandomVar>(name, width, &var, dimension, randmodeIdx);
     }
 
     // Register user-defined struct variable by recursively writing members
@@ -566,8 +568,9 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T>::value, void>::type
     write_var(VlQueue<T, N_MaxSize>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
-            m_vars[name] = std::make_shared<const VlRandomArrayVarTemplate<VlQueue<T, N_MaxSize>>>(
+        std::shared_ptr<const VlRandomVar>& entryr = m_vars[name];
+        if (!entryr || entryr->rawDatap() != &var) {  // New, or moved (see scalar write_var)
+            entryr = std::make_shared<const VlRandomArrayVarTemplate<VlQueue<T, N_MaxSize>>>(
                 name, width, &var, dimension, randmodeIdx);
         }
         if (dimension > 0) {
@@ -592,10 +595,10 @@ public:
     write_var(VlUnpacked<T, N_Depth>& var, uint32_t width, const std::string& name,
               uint32_t dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
-            m_vars[name]
-                = std::make_shared<const VlRandomArrayVarTemplate<VlUnpacked<T, N_Depth>>>(
-                    name, width, &var, dimension, randmodeIdx);
+        std::shared_ptr<const VlRandomVar>& entryr = m_vars[name];
+        if (!entryr || entryr->rawDatap() != &var) {  // New, or moved (see scalar write_var)
+            entryr = std::make_shared<const VlRandomArrayVarTemplate<VlUnpacked<T, N_Depth>>>(
+                name, width, &var, dimension, randmodeIdx);
         }
 
         if (dimension > 0) {
@@ -618,10 +621,11 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T_Value>::value, void>::type
     write_var(VlAssocArray<T_Key, T_Value>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        std::shared_ptr<const VlRandomVar>& entryr = m_vars[name];
+        if (!entryr || entryr->rawDatap() != &var) {  // New, or moved (see scalar write_var)
             std::vector<size_t> keyWidths;
             VlRandomAssocKeyWidths<VlAssocArray<T_Key, T_Value>>::push(keyWidths);
-            m_vars[name]
+            entryr
                 = std::make_shared<const VlRandomArrayVarTemplate<VlAssocArray<T_Key, T_Value>>>(
                     name, width, &var, dimension, randmodeIdx, keyWidths);
         }
@@ -1005,6 +1009,24 @@ public:
             m_arr_vars.erase(it);
         }
     }
+    // Drop the registration of variable 'name' and its members ('name.*'), or with
+    // membersOnly only of its members. Used for variables reached through a rand class
+    // handle that is null now, so the object they were registered from is not written.
+    void forget_var(const std::string& name, bool membersOnly = false) {
+        if (m_vars.empty()) return;
+        for (auto it = m_vars.lower_bound(name); it != m_vars.end();) {
+            const std::string& key = it->first;
+            if (key.compare(0, name.size(), name) != 0) break;  // Past the names it prefixes
+            const bool self = key.size() == name.size();
+            if ((self && !membersOnly) || (!self && key[name.size()] == '.')) {
+                clear_arr_table(key);
+                m_resizableArrs.erase(key);
+                it = m_vars.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     // varNames are the solver variables the constraint names, kept without copying until
     // clearConstraints(), so they must live that long (the generated code passes literals)
@@ -1117,6 +1139,9 @@ public:
     }
     void clearAll() {
         if (m_implp) m_implp->clearAll();
+    }
+    void forget_var(const char* name, bool membersOnly = false) {
+        if (m_implp) m_implp->forget_var(name, membersOnly);
     }
     void end_func_phases() {
         if (m_implp) m_implp->end_func_phases();

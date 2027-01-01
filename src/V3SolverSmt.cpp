@@ -138,6 +138,90 @@ public:
         }
         VL_DO_DANGLING(holderp->unlinkFrBack()->deleteTree(), holderp);
     }
+
+    // A rand class handle refers to the object to randomize at the time of each randomize()
+    // call, and is skipped when null (IEEE 1800-2023 18.4). Below helpers make the variables
+    // and constraints of such objects follow the handles.
+
+    // Condition that every class handle on the access path of memberRefp is not null, the
+    // innermost tested first; nullptr if there is no handle to test
+    static AstNodeExpr* newNonNullPathCondp(AstMemberRef* memberRefp) {
+        AstNodeExpr* condp = nullptr;
+        for (AstNode* nodep = memberRefp->fromp(); nodep;) {
+            AstNodeExpr* const exprp = VN_CAST(nodep, NodeExpr);
+            if (!exprp) break;
+            if (exprp->dtypep() && VN_IS(exprp->dtypep()->skipRefp(), ClassRefDType)) {
+                FileLine* const fl = exprp->fileline();
+                AstNodeExpr* const handlep = exprp->cloneTree(false);
+                handlep->foreach([](AstNodeVarRef* refp) { refp->access(VAccess::READ); });
+                AstNodeExpr* const neqp
+                    = new AstNeq{fl, handlep, new AstConst{fl, AstConst::Null{}}};
+                condp = condp ? new AstLogAnd{fl, neqp, condp} : neqp;
+            }
+            AstMemberRef* const fromRefp = VN_CAST(nodep, MemberRef);
+            if (!fromRefp) break;
+            nodep = fromRefp->fromp();
+        }
+        return condp;
+    }
+
+    // A constraint cloned from the class of a rand class handle is named
+    // <handle>__DT__..__DT__<constraint> (see processNestedConstraint in V3Randomize).
+    // Return the condition that the handles on its path are not null, or nullptr if it is not
+    // such a constraint.
+    static AstNodeExpr* newNestedConstraintGuardp(AstClass* classp, const AstConstraint* constrp,
+                                                  VMemberMap& memberMap) {
+        const std::string& name = constrp->name();
+        const std::string sep = GLOBAL_CONSTRAINT_SEPARATOR;
+        FileLine* const fl = constrp->fileline();
+        AstNodeExpr* pathp = nullptr;  // Handle reached so far
+        AstNodeExpr* condp = nullptr;
+        AstClass* curClassp = classp;
+        size_t pos;
+        for (size_t start = 0; (pos = name.find(sep, start)) != std::string::npos;
+             start = pos + sep.size()) {
+            const std::string memberName = name.substr(start, pos - start);
+            AstVar* varp = nullptr;
+            AstClass* ownerp = nullptr;
+            for (AstClass* cp = curClassp; cp && !varp;
+                 cp = cp->extendsp() ? cp->extendsp()->classp() : nullptr) {
+                varp = VN_CAST(memberMap.findMember(cp, memberName), Var);
+                ownerp = cp;
+            }
+            const AstClassRefDType* const refDtp
+                = varp ? VN_CAST(varp->dtypep()->skipRefp(), ClassRefDType) : nullptr;
+            if (!refDtp || varp->lifetime().isStatic()) {
+                if (pathp) VL_DO_DANGLING(pathp->deleteTree(), pathp);
+                if (condp) VL_DO_DANGLING(condp->deleteTree(), condp);
+                return nullptr;
+            }
+            if (!pathp) {
+                pathp = new AstVarRef{fl, ownerp, varp, VAccess::READ};
+            } else {
+                AstMemberRef* const memberRefp = new AstMemberRef{fl, pathp, varp};
+                memberRefp->dtypep(varp->dtypep());
+                pathp = memberRefp;
+            }
+            AstNodeExpr* const neqp
+                = new AstNeq{fl, pathp->cloneTree(false), new AstConst{fl, AstConst::Null{}}};
+            condp = condp ? new AstLogAnd{fl, condp, neqp} : neqp;
+            curClassp = refDtp->classp();
+        }
+        if (pathp) VL_DO_DANGLING(pathp->deleteTree(), pathp);
+        return condp;
+    }
+
+    // Statement dropping registered solver variable 'smtName' (with membersOnly, only its
+    // members 'smtName.*') from generator genp, see VlRandomizer::forget_var
+    static AstNodeStmt* newForgetVarStmtp(FileLine* fl, AstVar* genp, const std::string& smtName,
+                                          bool membersOnly) {
+        AstCExpr* const callp = new AstCExpr{fl};
+        callp->add(
+            new AstVarRef{fl, VN_AS(genp->user2p(), NodeModule), genp, VAccess::READWRITE});
+        callp->add(".forget_var(\"" + smtName + "\"" + (membersOnly ? ", true" : "") + ")");
+        callp->dtypeSetVoid();
+        return callp->makeStmt();
+    }
 };
 
 //######################################################################
@@ -1131,10 +1215,17 @@ class ConstraintExprVisitor final : public VNVisitor {
         varp->user3(true);
         AstBegin* initp = m_inlineInitBlockp;
         if (!initp) {
-            AstNodeFTask* const taskp = VN_AS(m_memberMap.findMember(varClassp, "new"), NodeFTask);
-            UASSERT_OBJ(taskp, varClassp, "No new() in class");
+            // On each randomize(), from the elements the array holds then (IEEE 1800-2023
+            // 18.4), not once in new()
+            AstNodeFTask* taskp
+                = VN_CAST(m_memberMap.findMember(varClassp, "randomize"), NodeFTask);
+            if (!taskp) taskp = m_memberrefInitTaskp;
+            if (!taskp) taskp = VN_AS(m_memberMap.findMember(varClassp, "new"), NodeFTask);
+            UASSERT_OBJ(taskp, varClassp, "No randomize() or new() in class");
             initp = newInitBlockp(taskp);
         }
+        // Drop the elements registered by the previous call, the array may have changed
+        initp->addStmtsp(SmtUtil::newForgetVarStmtp(fl, m_genp, smtName, /*membersOnly:*/ true));
         // At the beginning, so declared before referenced
         initp->addDeclsp(iterVarp);
         if (assocDtp) {
@@ -1156,7 +1247,21 @@ class ConstraintExprVisitor final : public VNVisitor {
                                const bool isGlobalConstrained, const bool foreignStatic,
                                const RandomizeMode randMode, AstMemberRef* const memberRefp,
                                const std::string& smtName, AstNodeModule* const classOrPackagep,
-                               AstNodeModule* const classp, AstBegin* const initp) {
+                               AstNodeModule* const classp, AstBegin* initp) {
+        // Reached through rand class handles, registered from their current values on each
+        // call, or dropped while one is null, so the object it was registered from is not
+        // written (IEEE 1800-2023 18.4)
+        if (memberRefp) {
+            if (AstNodeExpr* const condp = SmtUtil::newNonNullPathCondp(memberRefp)) {
+                FileLine* const fl = varp->fileline();
+                AstBegin* const guardedp
+                    = new AstBegin{fl, m_uniqueNames.get("__Vrand_nonnull"), nullptr, true};
+                initp->addStmtsp(new AstIf{
+                    fl, condp, guardedp,
+                    SmtUtil::newForgetVarStmtp(fl, m_genp, smtName, /*membersOnly:*/ false)});
+                initp = guardedp;
+            }
+        }
         uint32_t unpackedDims = 0;
         if (varp->dtypeSkipRefp()->isNonPackedArray()) {
             unpackedDims = varp->dtypep()->dimensions(false).second;
@@ -4338,7 +4443,14 @@ public:
                             AstTaskRef* const setupTaskRefp
                                 = new AstTaskRef{constrp->fileline(), taskp};
                             setupTaskRefp->classOrPackagep(classp);
-                            setupAllTaskp->addStmtsp(setupTaskRefp->makeStmt());
+                            AstNodeStmt* stmtp = setupTaskRefp->makeStmt();
+                            // A constraint of the object of a rand class handle applies
+                            // only while the handle is not null (IEEE 1800-2023 18.4)
+                            if (AstNodeExpr* const guardp = SmtUtil::newNestedConstraintGuardp(
+                                    nodep, constrp, m_memberMap)) {
+                                stmtp = new AstIf{constrp->fileline(), guardp, stmtp};
+                            }
+                            setupAllTaskp->addStmtsp(stmtp);
                         });
                 }
             }
