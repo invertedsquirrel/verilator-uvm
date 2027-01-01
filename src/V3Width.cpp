@@ -9313,7 +9313,7 @@ class WidthVisitor final : public VNVisitor {
                                  : VCastable{VCastable::UNSUPPORTED};
                 const bool matchingRefDTypes = portIfacep
                                                    ? ifaceCastable.isSameish()
-                                                   : similarDTypeRecurse(portDTypep, pinDTypep);
+                                                   : equivalentRefDType(portDTypep, pinDTypep);
                 const bool pinIsNull = VN_IS(pinp, Const) && VN_AS(pinp, Const)->num().isNull();
                 if ((portp->isRef() || portp->isConstRef()) && !matchingRefDTypes
                     && !pinp->fileline()->erroringOn()) {
@@ -10957,6 +10957,25 @@ class WidthVisitor final : public VNVisitor {
     static bool similarDTypeRecurse(const AstNodeDType* const node1p,
                                     const AstNodeDType* const node2p) {
         return node1p->skipRefp()->similarDType(node2p->skipRefp());
+    }
+    static bool isPackedIntegral(const AstNodeDType* const dtypep) {
+        if (VN_IS(dtypep, PackArrayDType)) return true;
+        if (const AstNodeUOrStructDType* const sdtypep = VN_CAST(dtypep, NodeUOrStructDType)) {
+            return sdtypep->packed();
+        }
+        return VN_IS(dtypep, BasicDType) && dtypep->isIntegralOrPacked();
+    }
+    static bool equivalentRefDType(const AstNodeDType* const portDTypep,
+                                   const AstNodeDType* const pinDTypep) {
+        if (similarDTypeRecurse(portDTypep, pinDTypep)) return true;
+        // IEEE 1800-2023 6.22.2: packed arrays, packed structures and built-in integral types
+        // are equivalent if they have the same width, signing, and number of states.
+        // Enums are only equivalent to themselves, so are not skipped.
+        const AstNodeDType* const portp = portDTypep->skipRefToEnump();
+        const AstNodeDType* const pinp = pinDTypep->skipRefToEnump();
+        return isPackedIntegral(portp) && isPackedIntegral(pinp) && portp->width() == pinp->width()
+               && portp->isSigned() == pinp->isSigned()
+               && portp->isFourstate() == pinp->isFourstate();
     }
     void iterateCheckFileDesc(AstNode* parentp, AstNode* underp, Stage stage) {
         UASSERT_OBJ(stage == BOTH, parentp, "Bad call");
