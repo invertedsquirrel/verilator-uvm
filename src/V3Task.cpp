@@ -599,6 +599,8 @@ class TaskVisitor final : public VNVisitor {
     V3SharedTmps m_consArrayTmps{"__VconsArrayTemp", VVarType::BLOCKTEMP};  // For ConsArray args
     V3SharedTmps m_forceTmps{"__Vforcefuncout", VVarType::VAR};  // For calls in force statements
     int m_unconVarNum = 0;  // Unique bad connection variable
+    int m_branchVarNum = 0;  // Unique fork branch variable for a called task
+    std::unordered_map<const AstNodeFTask*, bool> m_mayBlock;  // Cache of mayBlock
     std::map<const AstIface*, VifDispatcher> m_vifDispatchers;  // Dispatchers of each interface
 
     // STATE - across all visitors
@@ -631,18 +633,39 @@ class TaskVisitor final : public VNVisitor {
         m_scopep->addVarsp(newvscp);
         return newvscp;
     }
+    // True if the task has a timing control or calls a task that may, so it may suspend
+    bool mayBlock(const AstNodeFTask* taskp) {
+        if (!VN_IS(taskp, Task)) return false;
+        const auto it = m_mayBlock.find(taskp);
+        if (it != m_mayBlock.end()) return it->second;
+        m_mayBlock.emplace(taskp, false);  // Stops recursion
+        const bool result = taskp->exists([this](const AstNode* nodep) {
+            if (nodep->isTimingControl()) return true;
+            const AstNodeFTaskRef* const refp = VN_CAST(nodep, NodeFTaskRef);
+            return refp && refp->taskp() && mayBlock(refp->taskp());
+        });
+        m_mayBlock[taskp] = result;
+        return result;
+    }
     // Create variable for 'invarp' of the call 'refp', named after the called task and 'suffix'
     AstVarScope* createVarScope(const AstNodeFTaskRef* refp, AstVar* invarp,
                                 const std::string& suffix) {
         // Each process of the branch needs its own variable, so make it a local of the branch,
-        // which becomes a local of the forked process. A module temporary, such as the target
-        // V3Unknown makes for an out-of-range write, stays a variable of the module, as a
-        // nonblocking assignment may write it, which it does outside the process.
-        if (refp->taskp()->forkTask() && invarp->varType() != VVarType::MODULETEMP) {
+        // which becomes a local of the forked process. So does an argument of an automatic task
+        // the branch calls that may suspend, as another process may run the task meanwhile.
+        // A module temporary, such as the target V3Unknown makes for an out-of-range write,
+        // stays a variable of the module, as a nonblocking assignment may write it, which it
+        // does outside the process.
+        const bool forkTask = refp->taskp()->forkTask();
+        const bool blockingArg = m_forkItemp && invarp->isIO() && invarp->lifetime().isAutomatic()
+                                 && mayBlock(refp->taskp());
+        if ((forkTask || blockingArg) && invarp->varType() != VVarType::MODULETEMP) {
             UASSERT_OBJ(m_forkItemp, refp, "Fork task called outside of its fork branch");
+            // A branch may call the same task more than once
+            const std::string name = "__Vtask_" + refp->taskp()->shortName() + suffix
+                                     + (forkTask ? "" : "__" + cvtToStr(m_branchVarNum++));
             AstVar* const newvarp
-                = new AstVar{invarp->fileline(), VVarType::BLOCKTEMP,
-                             "__Vtask_" + refp->taskp()->shortName() + suffix, invarp};
+                = new AstVar{invarp->fileline(), VVarType::BLOCKTEMP, name, invarp};
             newvarp->funcLocal(true);
             newvarp->propagateAttrFrom(invarp);
             newvarp->isInternal(true);
@@ -2206,7 +2229,9 @@ class TaskVisitor final : public VNVisitor {
     // VISITORS
     void visit(AstNodeModule* nodep) override {
         VL_RESTORER(m_modp);
+        VL_RESTORER(m_branchVarNum);
         m_modp = nodep;
+        m_branchVarNum = 0;
         iterateChildren(nodep);
         UASSERT_OBJ(!m_insStmtp, nodep, "Didn't finish out last statement");
     }
