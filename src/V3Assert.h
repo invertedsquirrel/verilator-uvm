@@ -32,8 +32,17 @@ public:
     // Element data type of an unpacked array, else the data type itself
     static const AstNodeDType* sampledElementDTypep(const AstNodeDType* dtypep) VL_MT_DISABLED;
     static void collectDefaultDisable(AstNetlist* nodep) VL_MT_DISABLED;
-    static string assertCtlGetCall(const char* query, VAssertType type,
-                                   VAssertDirectiveType directiveType) VL_MT_DISABLED;
+    // Return an expression reading the assertion control state. With sitep, from newAssertSite(),
+    // this is the state of one assertion. Prefix and suffix are added to the C++ expression.
+    static AstCExpr* newAssertCtlGet(FileLine* flp, const char* query, VAssertType type,
+                                     VAssertDirectiveType directiveType, AstVar* sitep,
+                                     int width = 1, const string& prefix = "",
+                                     const string& suffix = "") VL_MT_DISABLED;
+    // True if the design has assertion controls that select scopes or assertions
+    static bool hasScopedAssertCtl(AstNetlist* nodep) VL_MT_DISABLED;
+    // Create a variable in modp with the handle of the control state of the assertion nodep
+    static AstVar* newAssertSite(const AstNode* nodep, AstNodeModule* modp,
+                                 const string& name) VL_MT_DISABLED;
     // Check an SVA value is within the implementation limit, else report it on nodep
     static bool checkSvaValueLimit(AstNode* nodep, const AstConst* constp,
                                    const char* what) VL_MT_DISABLED;
