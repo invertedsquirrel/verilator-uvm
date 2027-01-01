@@ -535,7 +535,10 @@ class EmitCModel final : public EmitCFunc {
         }
 
         if (v3Global.hasEvents()) puts("vlSymsp->clearTriggeredEvents();\n");
-        if (v3Global.hasClasses()) puts("vlSymsp->__Vm_deleter.deleteAll();\n");
+        if (v3Global.hasClasses()) {
+            puts("vlSymsp->__Vm_deleter.deleteAll();\n");
+            puts("vlSymsp->__Vm_deleter.gcStep(vlSymsp->_vm_contextp__);\n");
+        }
 
         puts("}\n");
 

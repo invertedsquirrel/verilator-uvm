@@ -28,6 +28,8 @@
 //      Emit to_string() if given interface is a field of a class that emits to_string()
 //  Each non-virtual and non-interface class:
 //      Emit clone(), the copy used by 'new <class handle>'
+//  Each non-interface class with class handles in its members:
+//      Emit __VgcVisit(), which visits them for the class cycle collector
 //
 //*************************************************************************
 
@@ -224,6 +226,51 @@ static void makeClone(AstClass* classp, VMemberMap& memberMap) {
     classp->addMembersp(funcp);
 }
 
+// Whether a variable of this type holds counted class handles the runtime can visit
+static bool gcDTypeHasRefs(const AstNodeDType* dtypep) {
+    dtypep = dtypep->skipRefp();
+    if (const AstClassRefDType* const refp = VN_CAST(dtypep, ClassRefDType)) {
+        return !refp->rawPointer();  // Raw pointers are not reference counted
+    }
+    if (const AstAssocArrayDType* const adtypep = VN_CAST(dtypep, AssocArrayDType)) {
+        return gcDTypeHasRefs(adtypep->subDTypep()) || gcDTypeHasRefs(adtypep->keyDTypep());
+    }
+    if (VN_IS(dtypep, QueueDType) || VN_IS(dtypep, DynArrayDType)
+        || VN_IS(dtypep, UnpackArrayDType) || VN_IS(dtypep, WildcardArrayDType)) {
+        return gcDTypeHasRefs(dtypep->subDTypep());
+    }
+    // Structs are not visited; their handles count as external references (safe)
+    return false;
+}
+
+static void makeGcVisit(AstClass* classp) {
+    FileLine* const flp = classp->fileline();
+    AstCFunc* const funcp = new AstCFunc{flp, "__VgcVisit", nullptr, "void"};
+    funcp->argTypes("VlGcVisitor& __Vgc");
+    funcp->isConst(false);
+    funcp->isStatic(false);
+    funcp->isVirtual(true);
+    funcp->protect(false);
+    bool ownRefs = false;
+    for (AstNode* const itemp : classp->memberspList()) {
+        const AstVar* const varp = VN_CAST(itemp, Var);
+        if (!varp || varp->isParam() || !gcDTypeHasRefs(varp->dtypep())) continue;
+        funcp->addStmtsp(new AstCStmt{flp, "vlGcVisit(__Vgc, " + varp->nameProtect() + ");"});
+        ownRefs = true;
+    }
+    if (!ownRefs) {
+        // The base class' method, if any, is the final overrider (interface classes have none)
+        VL_DO_DANGLING(funcp->deleteTree(), funcp);
+        return;
+    }
+    for (const AstClassExtends* const extendsp : classp->extendspList()) {
+        if (!extendsp->classp() || extendsp->classp()->isInterfaceClass()) continue;
+        funcp->prependStmtsp(new AstCStmt{
+            flp, EmitCUtil::prefixNameProtect(extendsp->classp()) + "::__VgcVisit(__Vgc);"});
+    }
+    classp->addMembersp(funcp);
+}
+
 class ToStringVisitor final : public VNVisitorConst {
     // NODE STATE
     //  AstNode::user1()  -> bool. to_string() was emitted
@@ -413,6 +460,7 @@ void V3Common::commonAll() {
             && classp != v3Global.rootp()->stdPackageProcessp()) {
             makeClone(classp, memberMap);
         }
+        if (classp && !classp->isInterfaceClass()) makeGcVisit(classp);
     }
 
     V3Global::dumpCheckGlobalTree("common", 0, dumpTreeEitherLevel() >= 3);

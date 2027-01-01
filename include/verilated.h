@@ -615,6 +615,9 @@ protected:
         VerilatedRandSampler m_randSampler
             = VerilatedRandSampler::SAMPLER_DEFAULT;  // Who samples randomize() results
         bool m_warnUnsatConstr = true;  // Warn on unsatisfied constraints
+        bool m_gcOff = false;  // Class cycle collector: disabled
+        bool m_gcStats = false;  // Class cycle collector: print statistics
+        uint64_t m_gcMinGrowth = 10000;  // Class cycle collector: minimum growth to collect
         VlOs::DeltaCpuTime m_cpuTimeStart{false};  // CPU time, starts when create first model
         VlOs::DeltaWallTime m_wallTimeStart{false};  // Wall time, starts when create first model
         int m_stdoutFD;  // Duplicated stdout file descriptor
@@ -743,6 +746,10 @@ public:
     void executingFinal(bool flag) VL_MT_SAFE;
     /// Return if quiet enabled
     bool quiet() const VL_MT_SAFE { return m_s.m_quiet; }
+    /// Return class cycle collector mode: 0 = off, 1 = on, 2 = on with statistics
+    int gcMode() const VL_MT_SAFE { return m_ns.m_gcOff ? 0 : m_ns.m_gcStats ? 2 : 1; }
+    /// Return class cycle collector minimum object count growth between collections
+    uint64_t gcMinGrowth() const VL_MT_SAFE { return m_ns.m_gcMinGrowth; }
     /// Enable quiet (also prevents need for OS calls to get CPU time)
     void quiet(bool flag) VL_MT_SAFE;
     /// Return randReset value
