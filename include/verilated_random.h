@@ -58,6 +58,8 @@ public:
 };
 using ArrayInfoMap = std::map<std::string, std::shared_ptr<const ArrayInfo>>;
 
+class VlRandomizer;
+
 class VlRandomVar VL_NOT_FINAL {
 public:
     // Key in ArrayInfoMap of an element of an array. Separated by a space, which is not in any
@@ -89,6 +91,10 @@ public:
     int width() const { return m_width; }
     int dimension() const { return m_dimension; }
     virtual void* datap(int /*idx*/) const { return m_datap; }
+    void* rawDatap() const { return m_datap; }
+    // Record the element table of a queue or associative array again (after
+    // VlRandomizer::releaseResizableArrTables)
+    virtual void rerecordArrTable(VlRandomizer& /*randomizer*/) const {}
     std::uint32_t randModeIdx() const { return m_randModeIdx; }
     bool randModeIdxNone() const { return randModeIdx() == std::numeric_limits<unsigned>::max(); }
     bool randModePerElem() const {
@@ -152,6 +158,7 @@ public:
                              std::uint32_t randModeIdx, const std::vector<size_t>& idxWidths = {})
         : VlRandomVar{name, width, datap, dimension, randModeIdx}
         , m_fallbackIdxWidths{idxWidths} {}
+    void rerecordArrTable(VlRandomizer& randomizer) const override;
     void* datap(int idx) const override {
         const std::string indexed_name = elementKey(name(), idx);
         const auto it = m_arrVarsRefp->find(indexed_name);
@@ -287,6 +294,10 @@ class VlRandomizer VL_NOT_FINAL {
     std::set<std::string> m_disabledVars;  // Variables with rand_mode off (skip write-back)
                                            // variables
     ArrayInfoMap m_arr_vars;  // Tracks each element in array structures for iteration
+    // Queues and associative arrays (of non-structs) in m_arr_vars. Their element entries
+    // are dropped after each solve and recorded again from the variable before the next.
+    std::set<std::string> m_resizableArrs;
+    bool m_arrReleased = false;  // Element entries of m_resizableArrs dropped
     // Arrays whose elements must be distinct grouped by unique constraint
     std::map<uint32_t, std::unordered_set<std::string>> m_uniqueArrays;
     const VlQueue<CData>* m_randmodep = nullptr;  // rand_mode state;
@@ -564,6 +575,7 @@ public:
             clear_arr_table(name);
             record_arr_table(var, name, dimension, {}, {});
             m_vars[name]->clearCountCache();
+            m_resizableArrs.insert(name);
         }
     }
 
@@ -618,6 +630,7 @@ public:
             clear_arr_table(name);
             record_arr_table(var, name, dimension, {}, {});
             m_vars[name]->clearCountCache();
+            m_resizableArrs.insert(name);
         }
     }
 
@@ -914,7 +927,8 @@ public:
         it->second = std::make_shared<const VlRandomArrayVarTemplate<VlQueue<T, N_MaxSize>>>(
             name, it->second->width(), &var, dimension, it->second->randModeIdx());
         m_index = 0;
-        update_arr_table(var, name, dimension);
+        // After releaseResizableArrTables the table is recorded again from the new var
+        if (!m_arrReleased) update_arr_table(var, name, dimension);
     }
 
     template <typename T, size_t N_MaxSize>
@@ -932,7 +946,8 @@ public:
         it->second = std::make_shared<const VlRandomArrayVarTemplate<VlUnpacked<T, N_Depth>>>(
             name, it->second->width(), &var, dimension, it->second->randModeIdx());
         m_index = 0;
-        update_arr_table(var, name, dimension);
+        // After releaseResizableArrTables the table is recorded again from the new var
+        if (!m_arrReleased) update_arr_table(var, name, dimension);
     }
 
     template <typename T, std::size_t N_Depth>
@@ -953,7 +968,8 @@ public:
             = std::make_shared<const VlRandomArrayVarTemplate<VlAssocArray<T_Key, T_Value>>>(
                 name, it->second->width(), &var, dimension, it->second->randModeIdx(), keyWidths);
         m_index = 0;
-        update_arr_table(var, name, dimension);
+        // After releaseResizableArrTables the table is recorded again from the new var
+        if (!m_arrReleased) update_arr_table(var, name, dimension);
     }
 
     template <typename T_Key, typename T_Value>
@@ -969,6 +985,17 @@ public:
             bracket_pos != std::string::npos ? name.substr(0, bracket_pos) : name, idx);
     }
 
+    // An object can live long after its last randomize(), and each element entry costs far
+    // more than the element itself, so drop the entries of queues and associative arrays
+    // after a solve, and record them again from the variables before the next one
+    void releaseResizableArrTables();
+    void restoreResizableArrTables();
+    template <typename T>
+    void rerecordArr(T& var, const std::string& name, int dimension) {
+        m_index = 0;
+        clear_arr_table(name);
+        record_arr_table(var, name, dimension, {}, {});
+    }
     // Helper: Clear existing array element entries for a base name
     void clear_arr_table(const std::string& name) {
         for (int index = 0;; ++index) {
@@ -1020,6 +1047,24 @@ public:
     void dump() const;
 #endif
 };
+
+// Only queues and associative arrays are recorded again; others need no table or keep theirs
+template <typename T>
+inline void vlRandomRerecordArr(VlRandomizer&, T&, const std::string&, int) {}
+template <typename T, size_t N_MaxSize>
+inline void vlRandomRerecordArr(VlRandomizer& randomizer, VlQueue<T, N_MaxSize>& var,
+                                const std::string& name, int dimension) {
+    randomizer.rerecordArr(var, name, dimension);
+}
+template <typename T_Key, typename T_Value>
+inline void vlRandomRerecordArr(VlRandomizer& randomizer, VlAssocArray<T_Key, T_Value>& var,
+                                const std::string& name, int dimension) {
+    randomizer.rerecordArr(var, name, dimension);
+}
+template <typename T>
+void VlRandomArrayVarTemplate<T>::rerecordArrTable(VlRandomizer& randomizer) const {
+    vlRandomRerecordArr(randomizer, *static_cast<T*>(rawDatap()), name(), dimension());
+}
 
 //=============================================================================
 // Member of a class holding its VlRandomizer, which is only created when needed. Every object of
