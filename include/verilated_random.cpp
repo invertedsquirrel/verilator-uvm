@@ -41,13 +41,16 @@
 //   push/pop or re-asserting. The surviving assumptions steer each free bit
 //   from the random target, spreading a wide range uniformly (fixing the
 //   boundary bias under `value < (1<<N)`, issue #7563) while keeping run-to-run
-//   diversity on tightly coupled bits. Array/queue rand vars skip pinning
-//   (per-element ranges aren't power-of-2 boundaries) and use the XOR rounds.
+//   diversity on tightly coupled bits, also for array elements. Variables of
+//   more than _VL_SOLVER_PIN_BITS_MAX bits in all use the XOR rounds instead.
 #define _VL_SOLVER_HASH_LEN 1
 #define _VL_SOLVER_HASH_LEN_TOTAL 4
 // Most bits that an XOR hash constraint samples. Solvers get very slow on an XOR of tens of
 // thousands of bits, e.g. of all elements of a large array. Fewer bits reduce the diversity.
 #define _VL_SOLVER_HASH_BITS_MAX 1024
+// Most bits that solveDiversityPins gives a random target to. Each conflicting bit costs a
+// solver call: 4096 bits took about 4 s for each randomize(), 2048 bits as long as XOR hashes.
+#define _VL_SOLVER_PIN_BITS_MAX 2048
 
 // clang-format off
 #if defined(__unix__) || defined(__unix) || (defined(__APPLE__) && defined(__MACH__))
@@ -1153,6 +1156,25 @@ bool VlRandomizer::nextFlat(VlRNG& rngr, VlSolverSession& sess,
     return false;  // Should not reach here
 }
 
+// No cell of a large space is small enough to enumerate, so its batch would be
+// near-copies of one solution. A plain solve with a random target for each bit is
+// more random, when the variables are few enough for that.
+bool VlRandomizer::ug2Declines() const {
+    return m_ug2.isLargeSpace && totalBits() <= _VL_SOLVER_PIN_BITS_MAX;
+}
+
+// Bits of all variables. Array elements are counted from m_arr_vars, as an array
+// variable's own count needs setArrayInfo(), which a cached UniGen2 witness skips.
+int VlRandomizer::totalBits() const {
+    int bits = 0;
+    for (const auto& var : m_vars) {
+        const VlRandomVar& v = *var.second;
+        bits += v.dimension() > 0 ? v.width() * v.countMatchingElements(m_arr_vars, v.name())
+                                  : v.totalWidth();
+    }
+    return bits;
+}
+
 // Enumerate one cell of the solution space, and cache the solutions in m_ug2.loThreshWitnesses.
 // The next call with the same constraint set will drain the cache before running the full
 // mechanism again.
@@ -1173,6 +1195,7 @@ bool VlRandomizer::unigen2(VlRNG& rngr, VlSolverSession& sess,
         return false;
     }
 
+    if (m_ug2.paramsValid && ug2Declines()) return false;
     // Nothing cached from a previous UG2 run, so refill the batch first.
     if (m_ug2.loThreshWitnesses.empty()) {
         VlSolverTxn txn{sess};
@@ -1191,6 +1214,7 @@ bool VlRandomizer::unigen2(VlRNG& rngr, VlSolverSession& sess,
             if (!estimateParameters(sess, rngr)) return false;
             m_ug2.paramsValid = true;
             m_ug2.lastSuccessI = -1;  // new params, so the old hint no longer applies
+            if (ug2Declines()) return false;
         }
 
         // A failed enumeration, as after a solver error, falls back to the plain solve
@@ -1456,14 +1480,9 @@ bool VlRandomizer::generateSamples(VlSolverSession& sess, VlRNG& rngr) VL_REQUIR
 }
 
 void VlRandomizer::solveDiversity(VlRNG& rngr, VlSolverSession& sess) VL_REQUIRES(sess.m_mutex) {
-    bool hasArray = false;
-    for (const auto& var : m_vars) {
-        if (var.second->dimension() > 0) {
-            hasArray = true;
-            break;
-        }
-    }
-    if (hasArray) {
+    // A random target for each bit spreads the values best, also for array elements. It costs
+    // a solver call for each conflicting bit, so very large arrays use XOR hashes instead.
+    if (totalBits() > _VL_SOLVER_PIN_BITS_MAX) {
         solveDiversityXor(rngr, sess);
     } else {
         solveDiversityPins(rngr, sess);
@@ -1499,20 +1518,23 @@ void VlRandomizer::solveDiversityPins(VlRNG& rngr, VlSolverSession& sess)
             applyModel(sess);
             return;
         }
+        if (status == VlSolverStatus::FAIL && round == 0) {
+            // The solver may not support check-sat-assuming: get back in step for XOR rounds,
+            // which need only check-sat
+            sess.resync();
+            solveDiversityXor(rngr, sess);
+            return;
+        }
         // Unknown or failure: the base solution already written stands
         if (status != VlSolverStatus::UNSAT) return;
-        // get-unsat-assumptions only echoes still-active literals,
-        // so the first in-range index is a live conflicting bit.
-        const std::vector<int> core = readUnsatAssumptions(sess);
-        bool droppedOne = false;
-        for (const int idx : core) {
-            if (idx < npins) {
-                dropped[idx] = true;
-                droppedOne = true;
-                break;
-            }
+        // Drop a random live conflicting bit: always the first would favour high bits. Skip
+        // indexes out of range or already dropped, which a solver should not name.
+        std::vector<int> live;
+        for (const int idx : readUnsatAssumptions(sess)) {
+            if (idx >= 0 && idx < npins && !dropped[idx]) live.push_back(idx);
         }
-        if (!droppedOne) return;
+        if (live.empty()) return;
+        dropped[live[VL_RANDOM_RNG_I(rngr) % live.size()]] = true;
     }
 }
 
