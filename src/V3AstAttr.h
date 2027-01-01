@@ -1047,7 +1047,7 @@ static constexpr bool validateArgsDescriptor(const char* descrp) {
     macro(DYN_INSERT,                         "insert",                 false,  CLEAN,  false,      "rr") \
     macro(DYN_POP,                            "pop",                    false,  CLEAN,  false,      "rrm") \
     macro(DYN_POP_FRONT,                      "pop_front",              false,  CLEAN,  false,      "") \
-    macro(DYN_PUSH,                           "push",                   false,  CLEAN,  false,      "rr") \
+    macro(DYN_PUSH,                           "push",                   false,  CLEAN,  false,      "rrr")\
     macro(DYN_PUSH_FRONT,                     "push_front",             false,  CLEAN,  false,      "r") \
     macro(DYN_RENEW,                          "renew",                  false,  CLEAN,  false,      "r") \
     macro(DYN_RENEW_COPY,                     "renew_copy",             false,  CLEAN,  false,      "rr") \
