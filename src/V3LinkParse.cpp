@@ -1587,6 +1587,15 @@ class LinkParseVisitor final : public VNVisitor {
                 m_coverpoints.emplace(coverpointName(pointp), pointp);
             }
         }
+        std::set<string> crossNames;
+        for (const AstNode* const declp : newFuncp->declspList()) {
+            if (VN_IS(declp, CoverCross)) crossNames.insert(declp->name());
+        }
+        for (AstNode* const declp : newFuncp->declspList()) {
+            if (AstCoverCross* const crossp = VN_CAST(declp, CoverCross)) {
+                createImplicitCoverpoints(crossp, crossNames);
+            }
+        }
         nodep->replaceWith(cgClassp);
         VL_DO_DANGLING(nodep->deleteTree(), nodep);
         iterate(cgClassp);
@@ -1602,6 +1611,41 @@ class LinkParseVisitor final : public VNVisitor {
         // AstParseRef (e.g. a member-select).
         const AstParseRef* const refp = VN_CAST(nodep->exprp(), ParseRef);
         return refp ? refp->name() : "";
+    }
+
+    // The name of the implicit coverpoint of a hierarchical cross item
+    static string dottedName(const AstNode* nodep) {
+        if (const AstDot* const dotp = VN_CAST(nodep, Dot)) {
+            return dottedName(dotp->lhsp()) + "__DOT__" + dottedName(dotp->rhsp());
+        }
+        return nodep->name();
+    }
+
+    // A cross item that is not a coverpoint is a variable, and creates a coverpoint as if by
+    // 'coverpoint <variable>;' (IEEE 1800-2023 19.6)
+    void createImplicitCoverpoints(AstCoverCross* crossp, const std::set<string>& crossNames) {
+        for (AstNode* const itemp : crossp->itemspList()) {
+            AstCoverpointRef* refp = VN_AS(itemp, CoverpointRef);
+            FileLine* const fl = refp->fileline();
+            AstNodeExpr* exprp = refp->exprp();
+            if (exprp) {
+                exprp->unlinkFrBack();
+                AstCoverpointRef* const newp = new AstCoverpointRef{fl, dottedName(exprp)};
+                refp->replaceWith(newp);
+                VL_DO_DANGLING(pushDeletep(refp), refp);
+                refp = newp;
+            }
+            if (m_coverpoints.count(refp->name())) {
+                if (exprp) VL_DO_DANGLING(pushDeletep(exprp), exprp);
+                continue;
+            }
+            // A cross of a cross is non-standard, and unsupported (V3Covergroup)
+            if (!exprp && crossNames.count(refp->name())) continue;
+            if (!exprp) exprp = new AstParseRef{fl, refp->name()};
+            AstCoverpoint* const pointp = new AstCoverpoint{fl, refp->name(), exprp};
+            m_coverpoints.emplace(refp->name(), pointp);
+            crossp->addHereThisAsNext(pointp);
+        }
     }
 
     AstVar* createCoverItemOption(AstNodeFuncCovItem* itemp, const string& typeName) {
@@ -1620,7 +1664,6 @@ class LinkParseVisitor final : public VNVisitor {
 
     // The coverpoint of the current covergroup a cross item names, or null
     const AstCoverpoint* findCoverpoint(const AstCoverpointRef* refp) const {
-        if (refp->exprp()) return nullptr;  // A hierarchical reference, unsupported
         const auto it = m_coverpoints.find(refp->name());
         return it == m_coverpoints.end() ? nullptr : it->second;
     }
@@ -1779,7 +1822,7 @@ class LinkParseVisitor final : public VNVisitor {
         if (nodep->selectp()) {
             // The candidate value of each cross item, of its coverpoint's type (IEEE 1800-2023
             // 19.6.1.3).  The standard names them, so they hide others in the filter without a
-            // warning.  A cross of an item that is not a coverpoint is unsupported (V3Covergroup).
+            // warning.
             FileLine* const fl = nodep->fileline();
             FileLine* const flNoWarn = new FileLine{fl};
             flNoWarn->modifyWarnOff(V3ErrorCode::UNUSEDSIGNAL, true);

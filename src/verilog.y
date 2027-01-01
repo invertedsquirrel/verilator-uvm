@@ -3992,8 +3992,7 @@ covergroup_value_range<nodeExprp>:  // ==IEEE-2012: covergroup_value_range
         ;
 
 covergroup_value_rangeNonExpr<nodeExprp>:  // IEEE: covergroup_value_range excluding a single expression
-                '[' cgexpr ':' cgexpr ']'
-                        { $$ = nullptr; BBCOVERIGN($1, "Unsupported: covergroup value range '[...]'"); DEL($2, $4); }
+                '[' cgexpr ':' cgexpr ']'               { $$ = new AstInsideRange{$1, $2, $4}; }
         //                      // IEEE-2023: added all four:
         //                      // Skipped as '$' is part of our expr
         //                      // IEEE-2023: '[' '$' ':' cgexpr ']'
@@ -7334,19 +7333,13 @@ bins_or_options<nodep>:  // ==IEEE: bins_or_options
         //
         |       yBINS idAny/*bin_identifier*/ bins_orBraE '=' trans_list iffE
                         { const bool isArray = GRAMMARP->coverBinArrayUnsized($3);
-                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_TRANSITION}, isArray};
-                          if ($6) BBCOVERIGN($6->fileline(), "Unsupported: 'iff' in transition cover bin (guard ignored)");
-                          DEL($6); }
+                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_TRANSITION}, isArray, $6}; }
         |       yIGNORE_BINS idAny/*bin_identifier*/ bins_orBraE '=' trans_list iffE
                         { const bool isArray = GRAMMARP->coverBinArrayUnsized($3);
-                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_IGNORE}, isArray};
-                          if ($6) BBCOVERIGN($6->fileline(), "Unsupported: 'iff' in transition cover bin (guard ignored)");
-                          DEL($6); }
+                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_IGNORE}, isArray, $6}; }
         |       yILLEGAL_BINS idAny/*bin_identifier*/ bins_orBraE '=' trans_list iffE
                         { const bool isArray = GRAMMARP->coverBinArrayUnsized($3);
-                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_ILLEGAL}, isArray};
-                          if ($6) BBCOVERIGN($6->fileline(), "Unsupported: 'iff' in transition cover bin (guard ignored)");
-                          DEL($6); }
+                          $$ = new AstCoverBin{$<fl>2, *$2, static_cast<AstCoverTransSet*>($5), VCoverBinsType{VCoverBinsType::BINS_ILLEGAL}, isArray, $6}; }
         |       yWILDCARD yBINS idAny/*bin_identifier*/ bins_orBraE '=' trans_list iffE
                         { $$ = nullptr; GRAMMARP->coverBinArrayUnsized($4); BBCOVERIGN($<fl>1, "Unsupported: 'wildcard' transition list in cover bin"); DEL($6, $7);}
         |       yWILDCARD yIGNORE_BINS idAny/*bin_identifier*/ bins_orBraE '=' trans_list iffE
@@ -7546,9 +7539,7 @@ cross_item<nodep>:  // ==IEEE: cross_item
                           } else {
                               // Verilator extension beyond strict IEEE (cross_item is a simple
                               // identifier): some tools accept a hierarchical/dotted reference.
-                              // Carry the reference expression (still an AstDot here) out of the
-                              // parser unchanged; later stages resolve and, eventually, implement
-                              // it as an implicit coverpoint.
+                              // V3LinkParse makes it an implicit coverpoint.
                               $1->v3warn(NONSTD, "Non-standard hierarchical reference as a coverage "
                                                  "cross item (an implicit coverpoint)");
                               $$ = new AstCoverpointRef{$1->fileline(), $1};

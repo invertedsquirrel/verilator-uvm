@@ -1,0 +1,49 @@
+t.Cls::cg_trans.next.auto[BLUE]: 0
+t.Cls::cg_trans.next.auto[GREEN]: 2
+t.Cls::cg_trans.next.auto[RED]: 0
+t.Cls::cg_trans.prev.auto[BLUE]: 0
+t.Cls::cg_trans.prev.auto[GREEN]: 1
+t.Cls::cg_trans.prev.auto[RED]: 1
+t.Cls::cg_trans.trans.<auto[BLUE],auto[GREEN]> [cross]: 0
+t.Cls::cg_trans.trans.<auto[BLUE],auto[RED]> [cross]: 0
+t.Cls::cg_trans.trans.<auto[GREEN],auto[BLUE]> [cross]: 0
+t.Cls::cg_trans.trans.<auto[GREEN],auto[RED]> [cross]: 0
+t.Cls::cg_trans.trans.<auto[RED],auto[BLUE]> [cross]: 0
+t.Cls::cg_trans.trans.<auto[RED],auto[GREEN]> [cross]: 1
+t.Cls::cg_trans.trans.same [cross]: 1
+t.cg.again.<auto[BLUE],auto_0> [cross]: 0
+t.cg.again.<auto[BLUE],auto_1> [cross]: 2
+t.cg.again.<auto[GREEN],auto_0> [cross]: 0
+t.cg.again.<auto[GREEN],auto_1> [cross]: 0
+t.cg.again.<auto[RED],auto_0> [cross]: 1
+t.cg.again.<auto[RED],auto_1> [cross]: 0
+t.cg.b.auto_0: 1
+t.cg.b.auto_1: 2
+t.cg.both.<auto[BLUE],auto_0> [cross]: 0
+t.cg.both.<auto[BLUE],auto_1> [cross]: 2
+t.cg.both.<auto[GREEN],auto_0> [cross]: 0
+t.cg.both.<auto[GREEN],auto_1> [cross]: 0
+t.cg.both.<auto[RED],auto_0> [cross]: 1
+t.cg.both.<auto[RED],auto_1> [cross]: 0
+t.cg.cfg__DOT__en.auto_0: 0
+t.cg.cfg__DOT__en.auto_1: 3
+t.cg.cfg_mode.auto_0: 0
+t.cg.cfg_mode.auto_1: 0
+t.cg.cfg_mode.auto_2: 3
+t.cg.cfg_mode.auto_3: 0
+t.cg.color.auto[BLUE]: 2
+t.cg.color.auto[GREEN]: 0
+t.cg.color.auto[RED]: 1
+t.cg.cp_b.auto_0: 1
+t.cg.cp_b.auto_1: 2
+t.cg.dotted.<auto_0,auto_0> [cross]: 0
+t.cg.dotted.<auto_0,auto_1> [cross]: 0
+t.cg.dotted.<auto_1,auto_0> [cross]: 1
+t.cg.dotted.<auto_1,auto_1> [cross]: 2
+t.cg.late.<auto_1,auto_0> [cross]: 0
+t.cg.late.<auto_1,auto_1> [cross]: 0
+t.cg.late.<auto_2,auto_0> [cross]: 1
+t.cg.late.<auto_2,auto_1> [cross]: 2
+t.cg.late.<auto_3,auto_0> [cross]: 0
+t.cg.late.<auto_3,auto_1> [cross]: 0
+t.cg.late.off [ignore,cross]: 0
