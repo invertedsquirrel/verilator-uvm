@@ -305,7 +305,8 @@ class TransformForksVisitor final : public VNVisitor {
 
         m_funcp->addNextHere(newfuncp);
         newfuncp->isLoose(m_funcp->isLoose());
-        newfuncp->slow(m_funcp->slow());
+        // Not slow, even if forked by an initial block, as it may run for the whole simulation
+        newfuncp->slow(false);
         newfuncp->isConst(m_funcp->isConst());
         newfuncp->declPrivate(true);
         // Create the call to the function
