@@ -89,6 +89,9 @@ struct RandModeTarget final {
         if (AstQueueSel* const selp = VN_CAST(fromp, QueueSel)) {
             return RandModeTarget::get(selp->fromp(), modp);
         }
+        if (AstArraySel* const selp = VN_CAST(fromp, ArraySel)) {
+            return RandModeTarget::get(selp->fromp(), modp);
+        }
         AstVar* receiverp = nullptr;
         AstClass* classp = VN_CAST(modp, Class);
         if (AstVarRef* const varrefp = VN_CAST(fromp, VarRef)) {
@@ -348,7 +351,7 @@ class RandomizeMarkVisitor final : public VNVisitor {
                     }
                     // If the class is randomized inline, all members use rand mode
                     if (nodep->user1() == IS_RANDOMIZED_INLINE) {
-                        RandomizeMode randMode = {};
+                        RandomizeMode randMode = {.asUQuad = varp->user1()};
                         randMode.usesMode = true;
                         varp->user1(randMode.asUQuad);
                     }
@@ -558,7 +561,7 @@ class RandomizeMarkVisitor final : public VNVisitor {
                 // Inline randomized then
                 UASSERT_OBJ(VN_IS(backp, Class), randVarp,
                             "No class found for inline randomized variable");
-                RandomizeMode randMode = {};
+                RandomizeMode randMode = {.asUQuad = randVarp->user1()};
                 randMode.usesMode = true;
                 randVarp->user1(randMode.asUQuad);
                 backp->user1(IS_RANDOMIZED_INLINE);
@@ -589,6 +592,24 @@ class RandomizeMarkVisitor final : public VNVisitor {
         iterateChildren(nodep);
         if (!nodep->backp()) VL_DO_DANGLING(nodep->deleteTree(), nodep);
     }
+    // True if exprp selects a packed element of a rand unpacked array, with all dimensions
+    static bool isRandArrayElement(const AstNodeExpr* exprp) {
+        const AstNodeDType* const dtypep = exprp->dtypep()->skipRefp();
+        const AstNodeUOrStructDType* const structp = VN_CAST(dtypep, NodeUOrStructDType);
+        if (!VN_IS(dtypep, BasicDType) && !VN_IS(dtypep, PackArrayDType)
+            && !(structp && structp->packed())) {
+            return false;
+        }
+        while (const AstArraySel* const selp = VN_CAST(exprp, ArraySel)) {
+            exprp = selp->fromp();
+            if (!VN_IS(exprp->dtypep()->skipRefp(), UnpackArrayDType)) return false;
+        }
+        if (const AstVarRef* const refp = VN_CAST(exprp, VarRef)) return refp->varp()->isRand();
+        if (const AstMemberRef* const refp = VN_CAST(exprp, MemberRef)) {
+            return refp->varp()->isRand();
+        }
+        return false;
+    }
     void visit(AstNodeFTaskRef* nodep) override {
         if (nodep->classOrPackagep() && nodep->classOrPackagep()->name() == "std")
             m_stdRandCallp = nodep;
@@ -597,9 +618,10 @@ class RandomizeMarkVisitor final : public VNVisitor {
             AstMethodCall* const methodCallp = VN_CAST(nodep, MethodCall);
             AstNodeExpr* const fromp = methodCallp ? methodCallp->fromp() : nullptr;
             bool valid = true;
-            if (VN_IS(fromp, ArraySel)) {
+            if (VN_IS(fromp, ArraySel) && !isRandArrayElement(fromp)) {
                 nodep->v3warn(E_UNSUPPORTED,
-                              "Unsupported: 'rand_mode()' on unpacked array element");
+                              "Unsupported: 'rand_mode()' on unpacked array element of type "
+                                  << fromp->dtypep()->prettyDTypeNameQ());
                 valid = false;
             } else if (VN_IS(fromp, StructSel)) {
                 nodep->v3warn(E_UNSUPPORTED,
@@ -640,14 +662,15 @@ class RandomizeMarkVisitor final : public VNVisitor {
                     valid = false;
                 } else if (randModeTarget.receiverp && randModeTarget.receiverp->isRand()) {
                     // Called on a rand member variable
-                    RandomizeMode randMode = {};
+                    RandomizeMode randMode = {.asUQuad = randModeTarget.receiverp->user1()};
                     randMode.usesMode = true;
+                    if (VN_IS(fromp, ArraySel)) randMode.perElement = true;
                     randModeTarget.receiverp->user1(randMode.asUQuad);
                 } else {
                     // Called on 'this' or a non-rand class instance
                     randModeTarget.classp->foreachMember([&](AstClass*, AstVar* varp) {
                         if (!varp->isRand()) return;
-                        RandomizeMode randMode = {};
+                        RandomizeMode randMode = {.asUQuad = varp->user1()};
                         randMode.usesMode = true;
                         varp->user1(randMode.asUQuad);
                     });
@@ -1413,21 +1436,13 @@ class RandomizeVisitor final : public VNVisitor {
                 } else if (AstVar* const varp = VN_CAST(memberp, Var)) {
                     RandomizeMode randMode = {.asUQuad = memberp->user1()};
                     if (!randMode.usesMode) return;
-                    const bool isStaticVar = varp->lifetime().isStatic();
+                    uint32_t& countr
+                        = varp->lifetime().isStatic() ? staticRandModeCount : randModeCount;
                     if (randMode.index == 0) {
-                        if (isStaticVar) {
-                            randMode.index = staticRandModeCount++;
-                        } else {
-                            randMode.index = randModeCount++;
-                        }
+                        randMode.index = countr;
                         memberp->user1(randMode.asUQuad);
-                    } else {
-                        if (isStaticVar) {
-                            staticRandModeCount = randMode.index + 1;
-                        } else {
-                            randModeCount = randMode.index + 1;
-                        }
                     }
+                    countr = randMode.index + randMode.entries(varp);
                 }
             });
             // Also account for rand_mode indices from globalConstrained sub-objects.
@@ -1443,7 +1458,7 @@ class RandomizeVisitor final : public VNVisitor {
                             // Static rand vars index into their own class's static
                             // rand mode array, not into the outer __Vrandmode.
                             if (subVarp->lifetime().isStatic()) return;
-                            const uint32_t needed = rm.index + 1;
+                            const uint32_t needed = rm.index + rm.entries(subVarp);
                             if (needed > randModeCount) randModeCount = needed;
                         }
                     });
@@ -1594,11 +1609,12 @@ class RandomizeVisitor final : public VNVisitor {
             m_ftaskp->prependDeclsp(varsp);
         }
     }
-    AstNodeStmt* wrapIfRandMode(AstClass* classp, AstVar* const varp, AstNodeStmt* stmtp) {
+    AstNodeStmt* wrapIfRandMode(AstClass* classp, AstVar* const varp, AstNodeStmt* stmtp,
+                                AstNodeExpr* indexp = nullptr) {
         const RandomizeMode rmode = {.asUQuad = varp->user1()};
         AstVar* const modeVarp = varp->lifetime().isStatic() ? getStaticRandModeVar(classp)
                                                              : RandModeVars::randModeVarp(classp);
-        return RandModeVars::wrapIfMode(rmode, modeVarp, stmtp);
+        return RandModeVars::wrapIfMode(rmode, modeVarp, stmtp, indexp);
     }
     AstVarRef* enumValueTabRefp(AstEnumDType* nodep) {
         // Return a reference to a constant table of the values of the given enum. The reference
@@ -1804,17 +1820,20 @@ class RandomizeVisitor final : public VNVisitor {
                 valp
                     = newRandValue(fl, randcVarp, (memberp ? memberp->dtypep() : exprp->dtypep()));
             }
-            AstAssign* assignp
-                = new AstAssign{fl,
-                                new AstSel{fl, exprp, offset + (memberp ? memberp->lsb() : 0),
-                                           memberp ? memberp->width() : exprp->width()},
-                                valp};
             AstVar* varp = nullptr;
             exprp->exists([&](const AstVarRef* varrefp) {
                 if (varrefp->access().isWriteOrRW()) varp = varrefp->varp();
                 return varp != nullptr;
             });
-            return wrapIfRandMode(VN_AS(m_modp, Class), varp, assignp);
+            const RandomizeMode randMode = {.asUQuad = varp ? varp->user1() : 0};
+            AstNodeExpr* const modeIndexp
+                = randMode.perElement ? RandModeVars::newModeIndex(fl, randMode, exprp) : nullptr;
+            AstAssign* assignp
+                = new AstAssign{fl,
+                                new AstSel{fl, exprp, offset + (memberp ? memberp->lsb() : 0),
+                                           memberp ? memberp->width() : exprp->width()},
+                                valp};
+            return wrapIfRandMode(VN_AS(m_modp, Class), varp, assignp, modeIndexp);
         }
     }
     AstNodeExpr* newRandValue(FileLine* const fl, AstVar* const randcVarp,
@@ -2213,14 +2232,35 @@ class RandomizeVisitor final : public VNVisitor {
             return memberRefp;
         }
     }
+    static AstNodeStmt* newModeSet(FileLine* const fl, AstNodeExpr* const arrayp,
+                                   AstNodeExpr* const indexp, AstNodeExpr* const rhsp) {
+        AstDynArraySel* const setp = new AstDynArraySel{fl, arrayp, indexp};
+        setp->dtypeSetUInt32();
+        return new AstAssign{fl, setp, rhsp};
+    }
+    // Set the mode of a variable/constraint, including of all elements. Consumes arrayp and rhsp
+    static AstNodeStmt* newModeSetAll(FileLine* const fl, const RandomizeMode mode,
+                                      const AstNode* const receiverp, AstNodeExpr* const arrayp,
+                                      AstNodeExpr* const rhsp) {
+        AstNodeStmt* const stmtsp = newModeSet(fl, arrayp, new AstConst{fl, mode.index}, rhsp);
+        if (!mode.perElement) return stmtsp;
+        const uint32_t entries = mode.entries(VN_AS(receiverp, Var));
+        for (uint32_t i = 1; i < entries; ++i) {
+            stmtsp->addNext(newModeSet(fl, arrayp->cloneTree(false),
+                                       new AstConst{fl, mode.index + i}, rhsp->cloneTree(false)));
+        }
+        return stmtsp;
+    }
     // Replace the node with an assignment to the mode variable. Called by visit(AstNodeFTaskRef*)
     void replaceWithModeAssign(AstNodeFTaskRef* const ftaskRefp, AstNode* const receiverp,
                                AstNodeExpr* const lhsp) {
         replaceWithModeAssignAndAppend(ftaskRefp, receiverp, lhsp, nullptr);
     }
     // Append BEFORE swap; backp()/nextp() unreliable after replaceWith.
+    // elementIndexp is the mode index, if called on an element of the receiver.
     void replaceWithModeAssignAndAppend(AstNodeFTaskRef* const ftaskRefp, AstNode* const receiverp,
-                                        AstNodeExpr* const lhsp, AstNode* const appendStmtp) {
+                                        AstNodeExpr* const lhsp, AstNode* const appendStmtp,
+                                        AstNodeExpr* const elementIndexp = nullptr) {
         FileLine* const fl = ftaskRefp->fileline();
         if (ftaskRefp->argsp()) {
             UASSERT_OBJ(VN_IS(ftaskRefp->backp(), StmtExpr), ftaskRefp, "Should be a statement");
@@ -2231,10 +2271,8 @@ class RandomizeVisitor final : public VNVisitor {
                 // mode
                 const RandomizeMode rmode = {.asUQuad = receiverp->user1()};
                 UASSERT_OBJ(rmode.usesMode, ftaskRefp, "Failed to set usesMode");
-                AstDynArraySel* const setp
-                    = new AstDynArraySel{fl, lhsp, new AstConst{fl, rmode.index}};
-                setp->dtypeSetUInt32();
-                newStmtp = new AstAssign{fl, setp, rhsp};
+                newStmtp = elementIndexp ? newModeSet(fl, lhsp, elementIndexp, rhsp)
+                                         : newModeSetAll(fl, rmode, receiverp, lhsp, rhsp);
             } else {
                 // For rand_mode: Called on 'this' or a non-rand class instance.
                 // For constraint_mode: Called on a class instance.
@@ -2249,8 +2287,8 @@ class RandomizeVisitor final : public VNVisitor {
             UASSERT_OBJ(!appendStmtp, ftaskRefp, "Append path requires arg-form rand_mode");
             const RandomizeMode rmode = {.asUQuad = receiverp->user1()};
             UASSERT_OBJ(rmode.usesMode, ftaskRefp, "Failed to set usesMode");
-            AstDynArraySel* const setp
-                = new AstDynArraySel{fl, lhsp, new AstConst{fl, rmode.index}};
+            AstDynArraySel* const setp = new AstDynArraySel{
+                fl, lhsp, elementIndexp ? elementIndexp : new AstConst{fl, rmode.index}};
             setp->dtypeSetUInt32();
             ftaskRefp->replaceWith(setp);
             VL_DO_DANGLING(pushDeletep(ftaskRefp), ftaskRefp);
@@ -2340,12 +2378,10 @@ class RandomizeVisitor final : public VNVisitor {
                     tmpVarps = AstNode::addNext(tmpVarps, randModeTmpVarp);
                 }
                 const RandomizeMode randMode = {.asUQuad = randVarp->user1()};
-                AstDynArraySel* const setp
-                    = new AstDynArraySel{fl, makeModeVarRef(exprp, randModeVarp, VAccess::WRITE),
-                                         new AstConst{fl, randMode.index}};
-                setp->dtypeSetUInt32();
-                setStmtsp
-                    = AstNode::addNext(setStmtsp, new AstAssign{fl, setp, new AstConst{fl, 1}});
+                setStmtsp = AstNode::addNext(
+                    setStmtsp, newModeSetAll(fl, randMode, randVarp,
+                                             makeModeVarRef(exprp, randModeVarp, VAccess::WRITE),
+                                             new AstConst{fl, 1}));
                 exprp = getFromp(exprp);
             }
             VL_DO_DANGLING(argp->unlinkFrBack()->deleteTree(), argp);
@@ -2601,11 +2637,16 @@ class RandomizeVisitor final : public VNVisitor {
                 VL_DO_CLEAR(pushDeletep(m_stmtp), m_stmtp = nullptr);
                 return;
             }
+            AstNodeExpr* elementIndexp = nullptr;
+            if (VN_IS(fromp, ArraySel)) {
+                const RandomizeMode randMode = {.asUQuad = receiverp->user1()};
+                elementIndexp = RandModeVars::newModeIndex(nodep->fileline(), randMode, fromp);
+            }
             AstNodeExpr* const lhsp = makeModeAssignLhs(nodep->fileline(), randModeTarget.classp,
                                                         randModeTarget.fromp, randModeVarp);
             replaceWithModeAssignAndAppend(
                 nodep, receiverp && receiverp->rand().isRand() ? receiverp : nullptr, lhsp,
-                classLevelStaticLoopp);
+                classLevelStaticLoopp, elementIndexp);
             return;
         }
 

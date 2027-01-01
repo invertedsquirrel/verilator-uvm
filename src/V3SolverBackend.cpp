@@ -61,14 +61,49 @@ AstVar* RandModeVars::randModeVarp(AstNodeModule* classp) {
     return nullptr;
 }
 
+AstNodeExpr* RandModeVars::newModeIndex(FileLine* fl, const RandomizeMode mode,
+                                        const AstNodeExpr* exprp) {
+    std::vector<const AstArraySel*> selps;  // Innermost (first dimension) last
+    if (mode.perElement) {
+        while (const AstArraySel* const selp = VN_CAST(exprp, ArraySel)) {
+            selps.push_back(selp);
+            exprp = selp->fromp();
+        }
+    }
+    AstNodeExpr* offsetp = nullptr;  // Flattened element number
+    AstNodeExpr* inRangep = nullptr;
+    for (auto it = selps.rbegin(); it != selps.rend(); ++it) {
+        const AstArraySel* const selp = *it;
+        const uint32_t elements
+            = VN_AS(selp->fromp()->dtypep()->skipRefp(), UnpackArrayDType)->elementsConst();
+        AstNodeExpr* bitp = selp->bitp()->cloneTreePure(false);
+        if (bitp->width() < 32) {
+            bitp = new AstExtend{fl, bitp, 32};
+        } else if (bitp->width() > 32) {
+            bitp = new AstSel{fl, bitp, 0, 32};
+        }
+        AstNodeExpr* const ltp
+            = new AstLt{fl, bitp->cloneTreePure(false), new AstConst{fl, elements}};
+        inRangep = inRangep ? new AstLogAnd{fl, inRangep, ltp} : ltp;
+        offsetp = offsetp ? static_cast<AstNodeExpr*>(new AstAdd{
+                                fl, new AstMul{fl, offsetp, new AstConst{fl, elements}}, bitp})
+                          : bitp;
+    }
+    if (!offsetp) return new AstConst{fl, mode.index};
+    // Out of range elements must not alias the mode of another variable
+    return new AstCond{fl, inRangep, new AstAdd{fl, new AstConst{fl, mode.index}, offsetp},
+                       new AstConst{fl, ~0U}};
+}
+
 AstNodeStmt* RandModeVars::wrapIfMode(const RandomizeMode mode, AstVar* modeVarp,
-                                      AstNodeStmt* stmtp) {
+                                      AstNodeStmt* stmtp, AstNodeExpr* indexp) {
     FileLine* const fl = stmtp->fileline();
     if (mode.usesMode) {
         // user2p can be either AstClass or AstClassPackage (for static constraints)
         AstNodeModule* const modp = VN_AS(modeVarp->user2p(), NodeModule);
-        AstDynArraySel* const atp = new AstDynArraySel{
-            fl, new AstVarRef{fl, modp, modeVarp, VAccess::READ}, new AstConst{fl, mode.index}};
+        AstDynArraySel* const atp
+            = new AstDynArraySel{fl, new AstVarRef{fl, modp, modeVarp, VAccess::READ},
+                                 indexp ? indexp : new AstConst{fl, mode.index}};
         atp->dtypeSetUInt32();
         return new AstIf{fl, atp, stmtp};
     }
