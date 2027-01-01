@@ -985,6 +985,9 @@ bool VlRandomizer::next_check_only(VlRNGReseeds& rngr) { return nextRandomize(rn
 bool VlRandomizer::next(VlRNGReseeds& rngr) {
     const bool result = !m_funcPhases.failed && nextRandomize(rngr, false);
     end_func_phases();
+    // The next call sets up the constraints again, so don't keep them in an object that might
+    // live long, and never be randomized again
+    clearConstraints();
     return result;
 }
 
@@ -1914,12 +1917,13 @@ void VlRandomizer::disable_soft(const std::string& varName) {
 }
 
 void VlRandomizer::clearConstraints() {
-    m_constraints.clear();
-    m_constraintVarNames.clear();
-    m_constraintVarEnds.clear();
-    m_constraints_line.clear();
-    m_solveBefore.clear();
-    m_softConstraints.clear();
+    // Assign instead of clear(), to free the memory
+    m_constraints = {};
+    m_constraintVarNames = {};
+    m_constraintVarEnds = {};
+    m_constraints_line = {};
+    m_solveBefore = {};
+    m_softConstraints = {};
     m_uniqueArrays.clear();  // Re-registered by constraint setup
     // Keep m_vars for class member randomization
 }

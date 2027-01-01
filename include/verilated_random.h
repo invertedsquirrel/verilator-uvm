@@ -1020,6 +1020,116 @@ public:
 };
 
 //=============================================================================
+// Member of a class holding its VlRandomizer, which is only created when needed. Every object of
+// a class hierarchy has this member if any class in it can be randomized (e.g. all UVM objects),
+// but most objects never are.
+
+class VlLazyRandomizer final {
+    // MEMBERS
+    std::unique_ptr<VlRandomizer> m_implp;  // The randomizer, nullptr until used
+    // Kept here as the constructor sets these for all objects
+    const VlQueue<CData>* m_randmodep = nullptr;  // See VlRandomizer::set_randmode
+    const VlQueue<CData>* m_static_randmodep = nullptr;  // See VlRandomizer::set_static_randmode
+
+    // METHODS
+    VlRandomizer& impl() {
+        if (VL_UNLIKELY(!m_implp)) {
+            m_implp.reset(new VlRandomizer);
+            if (m_randmodep) m_implp->set_randmode(*m_randmodep);
+            if (m_static_randmodep) m_implp->set_static_randmode(*m_static_randmodep);
+        }
+        return *m_implp;
+    }
+
+public:
+    // CONSTRUCTORS
+    VlLazyRandomizer() = default;
+    ~VlLazyRandomizer() = default;
+    VlLazyRandomizer(const VlLazyRandomizer& other)
+        : m_implp{other.m_implp ? new VlRandomizer{*other.m_implp} : nullptr}
+        , m_randmodep{other.m_randmodep}
+        , m_static_randmodep{other.m_static_randmodep} {}
+    VlLazyRandomizer(VlLazyRandomizer&&) = default;
+    VlLazyRandomizer& operator=(const VlLazyRandomizer& other) {
+        if (this != &other) {
+            m_implp.reset(other.m_implp ? new VlRandomizer{*other.m_implp} : nullptr);
+            m_randmodep = other.m_randmodep;
+            m_static_randmodep = other.m_static_randmodep;
+        }
+        return *this;
+    }
+    VlLazyRandomizer& operator=(VlLazyRandomizer&&) = default;
+
+    // METHODS - without effect on a VlRandomizer that has no variables and constraints
+    bool next(VlRNGReseeds& rngr) { return m_implp ? m_implp->next(rngr) : true; }
+    bool next_check_only(VlRNGReseeds& rngr) {
+        return m_implp ? m_implp->next_check_only(rngr) : true;
+    }
+    void clearConstraints() {
+        if (m_implp) m_implp->clearConstraints();
+    }
+    void clearAll() {
+        if (m_implp) m_implp->clearAll();
+    }
+    void end_func_phases() {
+        if (m_implp) m_implp->end_func_phases();
+    }
+    void copy_func_phases(const VlLazyRandomizer& other) {
+        if (other.m_implp) {
+            impl().copy_func_phases(*other.m_implp);
+        } else {
+            end_func_phases();
+        }
+    }
+    bool solve_func_args(VlRNGReseeds& rngr) {
+        return m_implp ? m_implp->solve_func_args(rngr) : false;
+    }
+
+    // METHODS - others, see VlRandomizer
+    void hard(std::string constraint, std::initializer_list<const char*> varNames = {},
+              const char* filename = "", uint32_t linenum = 0, const char* source = "") {
+        impl().hard(std::move(constraint), varNames, filename, linenum, source);
+    }
+    void soft(std::string constraint, const char* filename = "", uint32_t linenum = 0,
+              const char* source = "") {
+        impl().soft(std::move(constraint), filename, linenum, source);
+    }
+    void pin_var(const char* name, int width, uint64_t value) {
+        impl().pin_var(name, width, value);
+    }
+    void disable_soft(const std::string& varName) { impl().disable_soft(varName); }
+    void start_func_phases() { impl().start_func_phases(); }
+    bool func_constraint(std::initializer_list<const char*> args,
+                         std::initializer_list<const char*> vars) {
+        return impl().func_constraint(args, vars);
+    }
+    void rand_unique(const std::string& name, uint32_t key) { impl().rand_unique(name, key); }
+    void markRandc(const std::string& name) { impl().markRandc(name); }
+    void solveBefore(const std::string& beforeName, const std::string& afterName) {
+        impl().solveBefore(beforeName, afterName);
+    }
+    void set_randmode(const VlQueue<CData>& randmode) {
+        m_randmodep = &randmode;
+        if (m_implp) m_implp->set_randmode(randmode);
+    }
+    void set_static_randmode(const VlQueue<CData>& randmode) {
+        m_static_randmodep = &randmode;
+        if (m_implp) m_implp->set_static_randmode(randmode);
+    }
+    void mark_var_static(const char* name) { impl().mark_var_static(name); }
+    void set_var_disabled(const std::string& name) { impl().set_var_disabled(name); }
+    void clear_var_disabled(const std::string& name) { impl().clear_var_disabled(name); }
+    template <typename T, typename... T_Args>
+    void write_var(T& var, T_Args&&... args) {
+        impl().write_var(var, std::forward<T_Args>(args)...);
+    }
+    template <typename T>
+    void update_var(T& var, const char* name) {
+        impl().update_var(var, name);
+    }
+};
+
+//=============================================================================
 
 // Light wrapper for RNG used by std::randomize() to support scope-level randomization.
 class VlStdRandomizer final : public VlRandomizer {

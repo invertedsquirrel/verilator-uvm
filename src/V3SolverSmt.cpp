@@ -3204,6 +3204,8 @@ class SolverSmtLowering final : public V3SolverLowering {
     std::set<std::string> m_writtenVars;  // Track write_var calls per class to avoid duplicates
     std::map<AstClass*, VInsertionSet<AstVar*>> m_sizeConstrainedArrays;  // Per-class arrays
     uint32_t m_uniqueConstraintId = 0;  // current ID of unique call
+    // Generators whose constructor already passes the given rand_mode variable to them
+    std::set<std::pair<const AstVar*, const AstVar*>> m_randModesSet;
 
     // METHODS
     AstVar* getStaticRandModeVar(AstClass* const classp) {
@@ -4414,7 +4416,8 @@ public:
             } else {
                 beginValp = newSolverCallp(genp);
             }
-            if (randModeVarp) {
+            // Both might be of a base class, so shared by many classes
+            if (randModeVarp && m_randModesSet.emplace(genp, randModeVarp).second) {
                 AstNodeModule* const randModeClassp = VN_AS(randModeVarp->user2p(), Class);
                 AstNodeFTask* const newp
                     = VN_AS(m_memberMap.findMember(randModeClassp, "new"), NodeFTask);
@@ -4515,6 +4518,8 @@ public:
                 new AstVarRef{nodep->fileline(), VN_AS(classGenp->user2p(), NodeModule), classGenp,
                               VAccess::READ}});
             if (orderFuncs) addSetupStmtsp(newGenCallStmtp(classGenp, "end_func_phases()"));
+            // The object may live long, so don't keep the constraints in it
+            addSetupStmtsp(implementConstraintsClear(nodep->fileline(), classGenp));
         }
 
         // Set rand mode if present (not needed if classGenp exists and was copied)

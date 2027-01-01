@@ -2833,7 +2833,7 @@ AstNodeDType::CTypeRecursed AstNodeDType::cTypeRecurse(bool compound, bool packe
         } else if (bdtypep->isProcessRef()) {
             info.m_type = "::VlProcessRef";
         } else if (bdtypep->isRandomGenerator()) {
-            info.m_type = "::VlRandomizer";
+            info.m_type = "::VlLazyRandomizer";
         } else if (bdtypep->isStdRandomGenerator()) {
             info.m_type = "::VlStdRandomizer";
         } else if (bdtypep->isCovergroupInstHandle()) {
