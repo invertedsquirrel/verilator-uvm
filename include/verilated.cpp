@@ -3814,6 +3814,12 @@ void VerilatedContextImp::commandArgVl(const std::string& arg) {
         } else if (commandArgVlUint64(arg, "+verilator+error+limit+", u64, 0,
                                       std::numeric_limits<int>::max())) {
             errorLimit(static_cast<int>(u64));
+        } else if (arg == "+verilator+gc+off") {
+            m_ns.m_gcOff = true;
+        } else if (arg == "+verilator+gc+stats") {
+            m_ns.m_gcStats = true;
+        } else if (commandArgVlUint64(arg, "+verilator+gc+min+", u64, 1)) {
+            m_ns.m_gcMinGrowth = u64;
         } else if (arg == "+verilator+help") {
             VerilatedImp::versionDump();
             VL_PRINTF_MT("For help, please see 'verilator --help'\n");
@@ -4847,6 +4853,151 @@ void VlDeleter::deleteAll() VL_EXCLUDES(m_mutex) VL_EXCLUDES(m_deleteMutex) VL_M
         m_deleteNow.clear();
         m_deleteMutex.unlock();
     }
+}
+
+VlDeleter::~VlDeleter() {
+    deleteAll();
+#ifdef VL_DEBUG
+    // The model's variables are destroyed by now; free the cycles they kept alive, so leak
+    // checkers see no leaks. Not done otherwise, as freeing everything at exit takes time.
+    if (m_gcMode > 0) gcCollect();
+#endif
+    if (m_gcMode == 2) {
+        VL_PRINTF_MT("-Info: Class cycle collector: %" PRIu64 " collections, %" PRIu64
+                     " objects scanned, %" PRIu64 " freed, %.3f s\n",
+                     m_gcCollections, m_gcScanned, m_gcFreed, m_gcSeconds);
+    }
+    // Objects still alive (e.g. leaked by a final block) must not unlink from a dead registry
+    const VerilatedLockGuard lock{m_gcMutex};
+    for (VlClass* const objp : m_gcObjs) {
+        if (objp) objp->m_gcIndex = VlClass::GC_UNLINKED;
+    }
+    m_gcObjs.clear();
+    m_gcFree.clear();
+}
+
+void VlDeleter::gcStepSlow(VerilatedContext* contextp) VL_MT_UNSAFE {
+    if (VL_UNLIKELY(m_gcMode < 0)) {
+        // Configure on first use; command line arguments are parsed by now
+        m_gcMode = contextp->gcMode();
+        m_gcMinGrowth = contextp->gcMinGrowth();
+        if (const char* const envp = std::getenv("VERILATOR_GC")) {
+            const std::string env{envp};
+            if (env == "0" || env == "off") {
+                m_gcMode = 0;
+            } else if (env == "stats") {
+                m_gcMode = 2;
+            } else if (env == "1" || env == "on") {
+                m_gcMode = 1;
+            } else if (env == "stress") {
+                m_gcMode = 3;  // Testing: collect at every step
+            }
+        }
+        if (const char* const envp = std::getenv("VERILATOR_GC_MIN")) {
+            const unsigned long long value = std::strtoull(envp, nullptr, 10);
+            if (value) m_gcMinGrowth = value;
+        }
+    } else if (m_gcMode) {
+        gcCollect();
+    }
+    if (!m_gcMode) {
+        m_gcNextAt = std::numeric_limits<size_t>::max();
+        return;
+    }
+    if (m_gcMode == 3) {
+        m_gcNextAt = 0;
+        return;
+    }
+    // Next collection when the object count grew by max(min growth, count now), so time
+    // spent collecting stays proportional to the work of creating objects
+    const size_t count = gcObjects();
+    m_gcNextAt = count + std::max<size_t>(m_gcMinGrowth, count);
+}
+
+// Cycle collector, as in CPython. It needs no roots: an object is externally referenced if its
+// reference count is higher than the number of handles to it from members of registered
+// objects. Externally referenced objects and everything reachable from them are live; the
+// rest are unreachable cycles, which are freed by dropping their members' handles.
+// Handles the visitors do not see (locals of suspended coroutines, VL_KEEP_THIS of a running
+// class method, module and static variables, struct members, runtime internals) count as
+// external, so such objects stay alive.
+size_t VlDeleter::gcCollect() VL_MT_UNSAFE {
+    const VlOs::DeltaWallTime wallStart{true};
+    deleteAll();  // Registered objects now all have references
+    std::vector<VlClass*> stack;
+    std::vector<VlClass*> garbage;
+    size_t scanned = 0;
+    {
+        const VerilatedLockGuard lock{m_gcMutex};
+        // Compact the registry
+        m_gcObjs.erase(std::remove(m_gcObjs.begin(), m_gcObjs.end(), nullptr), m_gcObjs.end());
+        m_gcFree.clear();
+        scanned = m_gcObjs.size();
+        // Objects are scattered in memory; prefetch ahead as the loops are memory bound
+        constexpr size_t PREFETCH = 8;
+        for (size_t i = 0; i < scanned; ++i) {
+            if (VL_LIKELY(i + PREFETCH < scanned)) VL_PREFETCH_RW(m_gcObjs[i + PREFETCH]);
+            VlClass* const objp = m_gcObjs[i];
+            objp->m_gcIndex = i;
+            objp->m_gcRefs = static_cast<ptrdiff_t>(objp->m_counter.load());
+            objp->m_gcState = VlGcVisitor::TENTATIVE;
+        }
+        VlGcVisitor subtracter{VlGcVisitor::SUBTRACT, stack};
+        for (size_t i = 0; i < scanned; ++i) {
+            if (VL_LIKELY(i + PREFETCH < scanned)) VL_PREFETCH_RD(m_gcObjs[i + PREFETCH]);
+            m_gcObjs[i]->__VgcVisit(subtracter);
+        }
+        bool consistent = true;
+        for (VlClass* const objp : m_gcObjs) {
+            if (VL_UNLIKELY(objp->m_gcRefs < 0)) consistent = false;
+            if (objp->m_gcRefs != 0) {
+                objp->m_gcState = VlGcVisitor::REACHABLE;
+                stack.push_back(objp);
+            }
+        }
+        if (VL_UNLIKELY(!consistent)) {
+            // A visitor saw a handle not counted in the reference count; freeing anything
+            // might be unsafe
+            for (VlClass* const objp : m_gcObjs) objp->m_gcState = VlGcVisitor::UNTRACKED;
+            m_gcMode = 0;
+            VL_PRINTF_MT("%%Warning: Class cycle collector found inconsistent reference counts,"
+                         " disabled\n");
+            return 0;
+        }
+        VlGcVisitor marker{VlGcVisitor::MARK, stack};
+        while (!stack.empty()) {
+            VlClass* const objp = stack.back();
+            stack.pop_back();
+            objp->__VgcVisit(marker);
+        }
+        for (VlClass* const objp : m_gcObjs) {
+            if (objp->m_gcState == VlGcVisitor::TENTATIVE) {
+                // Hold a reference so nothing is deleted while clearing
+                objp->refCountInc();
+                garbage.push_back(objp);
+            }
+            objp->m_gcState = VlGcVisitor::UNTRACKED;
+        }
+    }
+    const double findSeconds = wallStart.deltaTime();
+    // Drop the handles of the garbage objects' members, then the extra references; the
+    // objects' counts reach zero and they go through normal deletion
+    VlGcVisitor clearer{VlGcVisitor::CLEAR, stack};
+    for (VlClass* const objp : garbage) objp->__VgcVisit(clearer);
+    for (VlClass* const objp : garbage) objp->refCountDec();
+    deleteAll();
+    const double seconds = wallStart.deltaTime();
+    ++m_gcCollections;
+    m_gcScanned += scanned;
+    m_gcFreed += garbage.size();
+    m_gcSeconds += seconds;
+    if (m_gcMode == 2) {
+        VL_PRINTF_MT("-Info: Class cycle collector: scanned %zu, freed %zu, live %zu, %.3f ms"
+                     " (%.3f ms finding garbage)\n",
+                     scanned, garbage.size(), gcObjects(), seconds * 1000.0,
+                     findSeconds * 1000.0);
+    }
+    return garbage.size();
 }
 
 //======================================================================
