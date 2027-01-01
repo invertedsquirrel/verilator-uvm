@@ -5149,6 +5149,9 @@ class WidthVisitor final : public VNVisitor {
                 if (AstIfaceRefDType* const adtypep
                     = VN_CAST(nodep->fromp()->dtypep()->skipRefp(), IfaceRefDType)) {
                     varp->sensIfacep(adtypep->ifaceViaCellp());
+                    // A write to an inout clockvar goes to its output clockvar (V3LinkLValue),
+                    // which is then also accessed through the interface reference
+                    nodep->varp()->sensIfacep(adtypep->ifaceViaCellp());
                 }
                 UINFO(9, "     done clocking msel " << nodep);
                 nodep->didWidth(true);  // Must not visit again: will confuse scopes
