@@ -1776,6 +1776,15 @@ class ConstVisitor final : public VNVisitor {
     }
 
     // Extraction checks
+    static bool keepIndexNarrow(const AstSel* nodep) {
+        // V3Unknown needs to see the index before it was narrowed, so don't optimize it
+        // until then, unless it's a constant that narrowing doesn't change
+        if (!nodep->indexNarrow()) return false;
+        const AstConst* const constp = VN_CAST(nodep->fromp(), Const);
+        if (!constp) return true;
+        if (constp->num().isFourState()) return false;
+        return constp->num().widthToFit() > nodep->widthConst();
+    }
     bool warnSelect(AstSel* nodep) {
         if (m_doGenerate) {
             // Never checked yet
@@ -4494,6 +4503,7 @@ class ConstVisitor final : public VNVisitor {
     //    v--- *S* This op specifies a type should use (S)hort-circuiting of its lhs op
 
     TREEOP1("AstSel{warnSelect(nodep)}",        "NEVER");
+    TREEOP1("AstSel{keepIndexNarrow(nodep)}",   "DONE");
     // Generic constants on both side.  Do this first to avoid other replacements
     TREEOPA("AstNodeBiop {$lhsp.castConst, $rhsp.castConst, nodep->isPredictOptimizable()}",  "replaceConst(nodep)");
     TREEOPA("AstNodeUniop{$lhsp.castConst, nodep->isPredictOptimizable()}",  "replaceConst(nodep)");

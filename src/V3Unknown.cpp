@@ -65,6 +65,8 @@ class UnknownVisitor final : public VNVisitor {
     V3UniqueNames m_lvboundNames;  // For generating unique temporary variable names
     std::unique_ptr<V3UniqueNames> m_xrandNames;  // For generating unique temporary variable names
 
+    std::vector<AstNode*> m_nopForceps;  // Force/release of only out of range bits, to remove
+
     // STATE - for current visit position (use VL_RESTORER)
     AstNodeModule* m_modp = nullptr;  // Current module
     AstNodeFTask* m_ftaskp = nullptr;  // Current function/task
@@ -91,9 +93,21 @@ class UnknownVisitor final : public VNVisitor {
         // Scan back to put the condlvalue above all selects (IE top of the lvalue)
         while (VN_IS(prep->backp(), NodeSel) || VN_IS(prep->backp(), Sel)
                || VN_IS(prep->backp(), MemberRef) || VN_IS(prep->backp(), StructSel)) {
+            // V3Task needs the select that resizes an output or inout argument
+            if (VN_IS(prep->backp()->backp(), ResizeLValue)) break;
             prep = VN_AS(prep->backp(), NodeExpr);
         }
         if (VN_IS(prep->backp(), AssignForce) || VN_IS(prep->backp(), Release)) {
+            if (condp->isZero()) {
+                // Always out of range, so the statement does nothing
+                AstNode* const stmtp = prep->backp();
+                // May have more than one such select
+                if (m_nopForceps.empty() || m_nopForceps.back() != stmtp) {
+                    m_nopForceps.push_back(stmtp);
+                }
+                VL_DO_DANGLING(condp->deleteTree(), condp);
+                return;
+            }
             // The conversion done in this function breaks force and release statements
             nodep->v3warn(E_UNSUPPORTED,
                           "Unsupported: Force / release statement with complex select expression");
@@ -119,8 +133,22 @@ class UnknownVisitor final : public VNVisitor {
             VNRelinker replaceHandle;
             AstNodeStmt* const origStmtp = stmtp->unlinkFrBack(&replaceHandle);
             AstNodeStmt* elseStmtp = nullptr;
-            const bool hasSideEffects = origStmtp->exists(
-                [](AstNode* const np) { return !np->isPure() || np->isTimingControl(); });
+            // A method called on the element itself, e.g. 'queues[i].push_back(x);', changes only
+            // the element, so isn't a side effect to keep
+            AstStmtExpr* const stmtExprp = VN_CAST(origStmtp, StmtExpr);
+            AstCMethodHard* const methodp
+                = stmtExprp ? VN_CAST(stmtExprp->exprp(), CMethodHard) : nullptr;
+            const auto isSideEffect
+                = [](AstNode* const np) { return !np->isPure() || np->isTimingControl(); };
+            bool hasSideEffects;
+            if (methodp && methodp->fromp() == prep) {
+                hasSideEffects = prep->exists(isSideEffect);
+                for (AstNode* pinp = methodp->pinsp(); pinp; pinp = pinp->nextp()) {
+                    hasSideEffects |= pinp->exists(isSideEffect);
+                }
+            } else {
+                hasSideEffects = origStmtp->exists(isSideEffect);
+            }
             if (hasSideEffects) {
                 // Copy original statement and replace `prep` with reference to tmp var to make
                 // sure that side effect will take place
@@ -170,7 +198,65 @@ class UnknownVisitor final : public VNVisitor {
                 return true;
             }
         }
+        // An extended value is no larger than before it was extended
+        if (const AstExtend* const extendp = VN_CAST(exprp, Extend)) {
+            return isStaticlyGte(msbConstp, extendp->lhsp());
+        }
         return false;
+    }
+    // Value of reading an out of range element of same type as 'nodep' (IEEE 1800-2023 7.4.5)
+    static AstConst* newOutOfRangeValue(AstNodeExpr* nodep) {
+        // TODO make a tieoff function that takes AstNode and returns typed value
+        const AstNodeDType* const dtypep = nodep->dtypep()->skipRefp();
+        V3Number xnum{nodep, nodep->width()};
+        if (dtypep->isDouble()) {
+            xnum = V3Number{nodep, V3Number::Double{}, 0.0};
+        } else if (dtypep->isString()) {
+            xnum = V3Number{nodep, V3Number::String{}, ""};
+        } else if (dtypep->isFourstate()) {
+            xnum.setAllBitsX();
+        } else {
+            xnum.setAllBits0();
+        }
+        return new AstConst{nodep->fileline(), xnum};
+    }
+    // Return the whole select that 'nodep' selects an array for, e.g. 'a[i][j]' given 'a[i]',
+    // or nullptr if it is not a scalar, or if not always evaluating it would lose side effects
+    static AstNodeExpr* boundRvalueTop(AstArraySel* nodep) {
+        AstNodeExpr* topp = nodep;
+        while (true) {
+            if (AstArraySel* const aboveArrayp = VN_CAST(topp->backp(), ArraySel)) {
+                if (aboveArrayp->fromp() != topp) break;
+                topp = aboveArrayp;
+            } else if (AstSel* const aboveSelp = VN_CAST(topp->backp(), Sel)) {
+                if (aboveSelp->fromp() != topp) break;
+                topp = aboveSelp;
+            } else if (AstStructSel* const aboveStructp = VN_CAST(topp->backp(), StructSel)) {
+                topp = aboveStructp;
+            } else {
+                break;
+            }
+        }
+        if (topp == nodep || !VN_IS(topp->dtypep()->skipRefp(), BasicDType)) return nullptr;
+        if (topp->isEvent()) return nullptr;
+        return topp->isPure() ? topp : nullptr;
+    }
+    // Return index with all of the bits that the source gave, undoing V3Width's narrowing
+    static AstNodeExpr* fullIndex(AstNodeExpr* indexp) {
+        if (AstSel* const selp = VN_CAST(indexp, Sel)) {
+            if (selp->indexNarrow()) {
+                indexp = selp->fromp()->unlinkFrBack();
+                VL_DO_DANGLING(selp->deleteTree(), selp);
+            }
+        }
+        return V3Const::constifyEdit(indexp);
+    }
+    // Remove upper bits of an index that aren't needed to address an in-range element
+    static AstNodeExpr* narrowIndex(AstNodeExpr* indexp, uint32_t maxIndex) {
+        const int width = V3Number::log2b(maxIndex) + 1;
+        if (indexp->width() <= width) return indexp;
+        FileLine* const fl = indexp->fileline();
+        return V3Const::constifyEdit(new AstSel{fl, indexp, 0, width});
     }
 
     AstNodeExpr* newExprStmtOrClone(AstNodeExpr*& exprp) {
@@ -423,16 +509,16 @@ class UnknownVisitor final : public VNVisitor {
             // If (maxmsb >= selected), we're in bound
             // See if the condition is constant true (e.g. always in bound due to constant select)
             // Note below has null backp(); the Edit function knows how to deal with that.
-            AstConst* const maxmsbConstp = new AstConst{
-                nodep->fileline(), AstConst::WidthedValue{}, nodep->lsbp()->width(), maxmsb};
-            AstNodeExpr* lsbp = V3Const::constifyEdit(nodep->lsbp()->unlinkFrBack());
+            AstNodeExpr* lsbp = fullIndex(nodep->lsbp()->unlinkFrBack());
+            AstConst* const maxmsbConstp
+                = new AstConst{nodep->fileline(), AstConst::WidthedValue{}, lsbp->width(), maxmsb};
             if (isStaticlyGte(maxmsbConstp, lsbp)) {
                 // We don't need to add a conditional; we know the existing expression is ok
                 VL_DO_DANGLING(maxmsbConstp->deleteTree(), maxmsbConstp);
-                nodep->lsbp(lsbp);
+                nodep->lsbp(narrowIndex(lsbp, maxmsb));
                 return;
             }
-            nodep->lsbp(newExprStmtOrClone(lsbp));
+            nodep->lsbp(narrowIndex(newExprStmtOrClone(lsbp), maxmsb));
             AstNodeExpr* condp
                 = V3Const::constifyEdit(new AstGte{nodep->fileline(), maxmsbConstp, lsbp});
             if (!lvalue) {
@@ -496,52 +582,52 @@ class UnknownVisitor final : public VNVisitor {
                         && modconstp->toUInt() <= static_cast<uint32_t>(declElements)) {
                         UINFO(9, "arraysel mod const " << declElements
                                                        << " >= " << modconstp->toUInt());
+                        nodep->bitp(narrowIndex(nodep->bitp()->unlinkFrBack(), declElements - 1));
                         return;
                     }
                 }
             }
 
             // See if the condition is constant true
+            AstNodeExpr* bitp = fullIndex(nodep->bitp()->unlinkFrBack());
             AstConst* const declElementsp
-                = new AstConst{nodep->fileline(), AstConst::WidthedValue{}, nodep->bitp()->width(),
+                = new AstConst{nodep->fileline(), AstConst::WidthedValue{}, bitp->width(),
                                static_cast<uint32_t>(declElements - 1)};
-            AstNodeExpr* bitp = V3Const::constifyEdit(nodep->bitp()->unlinkFrBack());
             if (isStaticlyGte(declElementsp, bitp)) {
                 // We don't need to add a conditional; we know the existing expression is ok
                 VL_DO_DANGLING(declElementsp->deleteTree(), declElementsp);
-                nodep->bitp(bitp);
+                nodep->bitp(narrowIndex(bitp, declElements - 1));
                 return;
             }
-            nodep->bitp(newExprStmtOrClone(bitp));
+            nodep->bitp(narrowIndex(newExprStmtOrClone(bitp), declElements - 1));
             AstNodeExpr* condp = new AstGte{nodep->fileline(), declElementsp, bitp};
             // Note below has null backp(); the Edit function knows how to deal with that.
             const AstNodeDType* const nodeDtp = nodep->dtypep()->skipRefp();
             if (!lvalue
                 // Making a scalar would break if we're making an array
-                && VN_IS(nodeDtp, BasicDType)) {
+                && VN_IS(nodeDtp, BasicDType)
+                // An event has no default value, and must stay a reference for triggers
+                && !nodep->isEvent()) {
                 // ARRAYSEL(...) -> COND(LT(bit<maxbit), ARRAYSEL(...), {width{1'bx}})
                 VNRelinker replaceHandle;
                 nodep->unlinkFrBack(&replaceHandle);
-                // TODO make a tieoff function that takes AstNode and returns typed value
-                V3Number xnum{nodep, nodep->width()};
-                if (nodeDtp->isDouble()) {
-                    xnum = V3Number{nodep, V3Number::Double{}, 0.0};
-                } else if (nodeDtp->isString()) {
-                    xnum = V3Number{nodep, V3Number::String{}, ""};
-                } else {
-                    if (nodeDtp->isFourstate()) {
-                        xnum.setAllBitsX();
-                    } else {
-                        xnum.setAllBits0();
-                    }
-                }
-                AstNode* const newp = new AstCond{nodep->fileline(), condp, nodep,
-                                                  new AstConst{nodep->fileline(), xnum}};
+                AstNode* const newp
+                    = new AstCond{nodep->fileline(), condp, nodep, newOutOfRangeValue(nodep)};
                 UINFOTREE(9, newp, "", "_new");
                 // Link in conditional, can blow away temp xor
                 replaceHandle.relink(newp);
                 // Added X's, tristate them too
                 iterate(newp);
+            } else if (AstNodeExpr* const topp = lvalue ? nullptr : boundRvalueTop(nodep)) {
+                // Mid-multidimension read of a scalar
+                // ARRAYSEL(ARRAYSEL(...)) -> COND(bit<maxbit, ARRAYSEL(ARRAYSEL(...)), default)
+                VNRelinker replaceHandle;
+                topp->unlinkFrBack(&replaceHandle);
+                AstNodeExpr* const defaultp = newOutOfRangeValue(topp);
+                replaceHandle.relink(new AstCond{nodep->fileline(), condp, topp, defaultp});
+                // Added X's, tristate them too. 'topp' is already being iterated.
+                iterate(condp);
+                iterate(defaultp);
             } else if (!lvalue) {  // Mid-multidimension read, just use zero
                 // ARRAYSEL(...) -> ARRAYSEL(COND(LT(bit<maxbit), bit, 0))
                 VNRelinker replaceHandle;
@@ -568,6 +654,7 @@ public:
         : m_lvboundNames{"__Vlvbound"}
         , m_xrandNames{std::make_unique<V3UniqueNames>(s_xrandPrefix)} {
         iterate(nodep);
+        for (AstNode* const stmtp : m_nopForceps) pushDeletep(stmtp->unlinkFrBack());
     }
     ~UnknownVisitor() override {  //
         V3Stats::addStat("Unknowns, variables created", m_statUnkVars);

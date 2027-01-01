@@ -92,7 +92,7 @@
                   {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__val_1","addr":"(XC)","loc":"d,18:17,18:20","dtypep":"(I)","access":"RD","varp":"(FB)","varScopep":"(EB)"}
                 ],
                  "lsbp": [
-                  {"type":"SEL","addr":"(YC)","loc":"d,18:22,18:23","dtypep":"(ZC)","widthConst":4,
+                  {"type":"SEL","addr":"(YC)","loc":"d,18:22,18:23","dtypep":"(ZC)","widthConst":4,"indexNarrow":true,
                    "fromp": [
                     {"type":"MULS","addr":"(AD)","loc":"d,18:22,18:23","dtypep":"(BD)",
                      "lhsp": [
@@ -114,7 +114,7 @@
                 {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__ret_2","addr":"(HD)","loc":"d,18:7,18:10","dtypep":"(L)","access":"WR","varp":"(HB)","varScopep":"(GB)"}
               ],
                "lsbp": [
-                {"type":"SEL","addr":"(ID)","loc":"d,18:11,18:12","dtypep":"(JD)","widthConst":3,
+                {"type":"SEL","addr":"(ID)","loc":"d,18:11,18:12","dtypep":"(JD)","widthConst":3,"indexNarrow":true,
                  "fromp": [
                   {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__i_3","addr":"(KD)","loc":"d,18:11,18:12","dtypep":"(JB)","access":"RD","varp":"(KB)","varScopep":"(IB)"}
                 ],
@@ -214,7 +214,7 @@
                   {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__val_5","addr":"(YE)","loc":"d,18:17,18:20","dtypep":"(I)","access":"RD","varp":"(OB)","varScopep":"(NB)"}
                 ],
                  "lsbp": [
-                  {"type":"SEL","addr":"(ZE)","loc":"d,18:22,18:23","dtypep":"(ZC)","widthConst":4,
+                  {"type":"SEL","addr":"(ZE)","loc":"d,18:22,18:23","dtypep":"(ZC)","widthConst":4,"indexNarrow":true,
                    "fromp": [
                     {"type":"MULS","addr":"(AF)","loc":"d,18:22,18:23","dtypep":"(BD)",
                      "lhsp": [
@@ -236,7 +236,7 @@
                 {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__ret_6","addr":"(FF)","loc":"d,18:7,18:10","dtypep":"(L)","access":"WR","varp":"(QB)","varScopep":"(PB)"}
               ],
                "lsbp": [
-                {"type":"SEL","addr":"(GF)","loc":"d,18:11,18:12","dtypep":"(JD)","widthConst":3,
+                {"type":"SEL","addr":"(GF)","loc":"d,18:11,18:12","dtypep":"(JD)","widthConst":3,"indexNarrow":true,
                  "fromp": [
                   {"type":"VARREF","name":"__Vfunc_vlvbound_test.foo__i_7","addr":"(HF)","loc":"d,18:11,18:12","dtypep":"(JB)","access":"RD","varp":"(SB)","varScopep":"(RB)"}
                 ],

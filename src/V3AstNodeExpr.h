@@ -4254,6 +4254,7 @@ class AstSel final : public AstNodeBiop {
     int m_declElWidth;  // If a packed array, the number of bits per element
     // Selection width (!= this->width() from V3Clean onwards, != this->widthMin() in V3Width)
     int m_widthConst;
+    bool m_indexNarrow = false;  // Added by V3Width to narrow an index; V3Unknown checks fromp()
 
 public:
     AstSel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* lsbp, int bitwidth)
@@ -4293,7 +4294,8 @@ public:
     bool sizeMattersLhs() const override { return false; }
     bool sizeMattersRhs() const override { return false; }
     bool sameNode(const AstNode* otherp) const override {
-        return widthConst() == VN_DBG_AS(otherp, Sel)->widthConst();
+        const AstSel* const samep = VN_DBG_AS(otherp, Sel);
+        return widthConst() == samep->widthConst() && indexNarrow() == samep->indexNarrow();
     }
     uint64_t instrCount() const override {
         return widthInstrs() * (VN_CAST(lsbp(), Const) ? 3 : 10) + 1;
@@ -4307,6 +4309,8 @@ public:
     void declRange(const VNumRange& flag) { m_declRange = flag; }
     int declElWidth() const { return m_declElWidth; }
     void declElWidth(int flag) { m_declElWidth = flag; }
+    bool indexNarrow() const { return m_indexNarrow; }
+    void indexNarrow(bool flag) { m_indexNarrow = flag; }
 };
 class AstShiftL final : public AstNodeBiop {
     // @astgen makeDfgVertex
