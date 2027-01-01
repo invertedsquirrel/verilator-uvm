@@ -944,6 +944,10 @@ class ConstVisitor final : public VNVisitor {
     VNIdAllocator m_ids;  // Node id allocator
     bool m_params = false;  // If true, propagate parameterized and true numbers only
     bool m_required = false;  // If true, must become a constant
+    // Functions checked by isConstCallFoldable: true if calls with constant arguments may be
+    // evaluated
+    std::unordered_map<const AstFunc*, bool> m_constCallFuncs;
+    std::unordered_map<const AstFunc*, const AstNodeModule*> m_constCallFuncMods;
     bool m_wremove = true;  // Inside scope, no assignw removal
     bool m_warn = false;  // Output warnings
     bool m_doExpensive = false;  // Enable computationally expensive optimizations
@@ -961,6 +965,7 @@ class ConstVisitor final : public VNVisitor {
     const AstAttrOf* m_attrp = nullptr;  // Current attribute
     VDouble0 m_statBitOpReduction;  // Ops reduced in ConstBitOpTreeVisitor
     VDouble0 m_statConcatMerge;  // Concat merges
+    VDouble0 m_statConstCallFolds;  // Function calls with constant arguments evaluated
     VDouble0 m_statCondExprRedundant;  // Conditional repeated expressions
     VDouble0 m_statIfCondExprRedundant;  // Conditional repeated expressions
     VDouble0 m_statMemberAccessVisits;  // Nodes visited by containsMemberAccessRecurse
@@ -4259,10 +4264,126 @@ class ConstVisitor final : public VNVisitor {
         iterateChildren(nodep);
         m_hasJumpDelay = true;  // As don't analyze inside tasks for timing controls
     }
+    // True if calls to this function may be evaluated at compile time: a plain Verilog
+    // function without side effects or outside state
+    bool isConstCallFunc(const AstFunc* funcp) {
+        if (!funcp || !funcp->verilogFunction()) return false;
+        if (funcp->dpiImport() || funcp->dpiExport() || funcp->classMethod() || funcp->recursive()
+            || funcp->isVirtual() || funcp->pureVirtual() || funcp->isExternProto()
+            || funcp->taskPublic() || funcp->dpiContext() || funcp->underGenerate()) {
+            return false;
+        }
+        if (!funcp->stmtsp()) return false;
+        const auto pair = m_constCallFuncs.emplace(funcp, false);
+        if (pair.second) pair.first->second = isConstCallFoldableFunc(funcp);
+        return pair.first->second;
+    }
+    // True if this call has only constant arguments, and calls a plain Verilog function that
+    // cannot have side effects, so it may be evaluated now. E.g. a lookup table function
+    // called with generate indices, which V3Task might not inline when it is large.
+    bool isConstCallFoldable(const AstFuncRef* nodep) {
+        const AstFunc* const funcp = VN_CAST(nodep->taskp(), Func);
+        if (!isConstCallFunc(funcp)) return false;
+        // Only a function of this module or of a package: a reference elsewhere, e.g. from a
+        // class's constraint to a module's function, may be an error V3LinkDot reports later
+        const AstNodeModule* const funcModp = funcModule(funcp);
+        if (funcModp != m_modp && !VN_IS(funcModp, Package)) return false;
+        // Arguments are constants, or pure expressions of constants and parameters
+        for (const AstNode* argp = nodep->argsp(); argp; argp = argp->nextp()) {
+            const AstArg* const ap = VN_CAST(argp, Arg);
+            if (!ap || !ap->exprp() || !ap->exprp()->isPure()) return false;
+            if (VN_IS(ap->exprp(), Const)) continue;
+            const bool nonConst = ap->exprp()->exists([](const AstNode* np) {
+                if (const AstNodeVarRef* const refp = VN_CAST(np, NodeVarRef)) {
+                    return !refp->varp() || !refp->varp()->isParam();
+                }
+                return VN_IS(np, NodeFTaskRef) || VN_IS(np, NodeCCall)
+                       || VN_IS(np, LambdaArgRef);
+            });
+            if (nonConst) return false;
+        }
+        return true;
+    }
+    const AstNodeModule* funcModule(const AstFunc* funcp) {
+        const auto pair = m_constCallFuncMods.emplace(funcp, nullptr);
+        if (pair.second) {
+            for (const AstNode* np = funcp; np; np = np->backp()) {
+                if (const AstNodeModule* const modp = VN_CAST(np, NodeModule)) {
+                    pair.first->second = modp;
+                    break;
+                }
+            }
+        }
+        return pair.first->second;
+    }
+    static bool isConstCallFoldableFunc(const AstFunc* funcp) {
+        // No state: only read-only input ports, the return value, which is only written, and
+        // the function's own variables, besides parameters. The simulation does not give a
+        // local variable a value from an earlier call: it gives up on a read before a write.
+        const AstVar* const fvarp = funcp->fvarp();
+        std::unordered_set<const AstVar*> inputs;
+        bool hasState = false;
+        funcp->foreach([&](const AstVar* varp) {
+            if (varp == fvarp) return;
+            if (!varp->isIO()) {
+                inputs.emplace(varp);
+                return;
+            }
+            if (!varp->isReadOnly() || varp->isRef() || varp->isConstRef()) {
+                hasState = true;
+            }
+            inputs.emplace(varp);
+        });
+        if (hasState) return false;
+        const bool badRef = funcp->exists([&](const AstNodeVarRef* refp) {
+            const AstVar* const varp = refp->varp();
+            if (!varp) return true;
+            if (varp == fvarp) return refp->access().isReadOrRW();
+            if (varp->isParam()) return false;
+            // V3Unknown's X value for an out-of-range select: the simulation gives up if it
+            // reads one, as it has no value
+            if (varp->varType() == VVarType::XTEMP) return !refp->access().isReadOnly();
+            if (inputs.find(varp) == inputs.end()) return true;
+            return !refp->access().isReadOnly() && varp->isIO();
+        });
+        if (badRef) return false;
+        // Calls, system tasks/functions and timing may have side effects, so not those.
+        // $display and $stop (e.g. a $fatal in a default case) are allowed: the simulation
+        // gives up if it executes one.
+        return !funcp->exists([](const AstNode* np) {
+            return VN_IS(np, NodeFTaskRef) || VN_IS(np, NodeCCall) || VN_IS(np, Finish)
+                   || VN_IS(np, NodeReadWriteMem) || VN_IS(np, FOpen) || VN_IS(np, FClose)
+                   || VN_IS(np, Rand) || VN_IS(np, URandomRange) || VN_IS(np, Delay)
+                   || VN_IS(np, EventControl) || VN_IS(np, Wait) || VN_IS(np, Fork)
+                   || VN_IS(np, CStmt) || VN_IS(np, CExpr) || VN_IS(np, SystemF)
+                   || VN_IS(np, SystemT) || VN_IS(np, TestPlusArgs) || VN_IS(np, ValuePlusArgs)
+                   || VN_IS(np, Time) || VN_IS(np, TimeD) || VN_IS(np, ScopeName);
+        });
+    }
+    // Like replaceWithSimulation, but leaves the node alone if it cannot be computed
+    bool tryReplaceWithSimulation(AstNode* nodep) {
+        SimulateVisitor simvis;
+        simvis.mainConstCallEmulate(nodep);
+        if (!simvis.optimizable()) return false;
+        AstNode* const valuep = simvis.fetchValueNull(nodep);  // valuep is owned by Simulate
+        if (!valuep || !VN_IS(valuep, Const)) return false;
+        AstNode* const newp = valuep->cloneTree(false);
+        newp->fileline(nodep->fileline());
+        nodep->replaceWithKeepDType(newp);
+        UINFO(4, "Constant call simulated->" << newp);
+        ++m_statConstCallFolds;
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
+        return true;
+    }
     void visit(AstFuncRef* nodep) override {
         visit(static_cast<AstNodeFTaskRef*>(nodep));
         if (m_params) {  // Only parameters force us to do constant function call propagation
             replaceWithSimulation(nodep);
+        } else if (m_doExpensive && m_globalPass && !v3Global.assertScoped()) {
+            // Not required, but cheaper than a call at run time, so do it if we can. Only in
+            // whole-netlist passes after V3Width, V3Randomize and V3Assert, so those still see
+            // (and report errors on) the call, and as the simulation uses user#'s.
+            if (isConstCallFoldable(nodep)) tryReplaceWithSimulation(nodep);
         }
     }
     void visit(AstArg* nodep) override {
@@ -4867,6 +4988,7 @@ public:
         V3Stats::addStatSum("Optimizations, If cond redundant expressions",
                             m_statIfCondExprRedundant);
         V3Stats::addStatSum("Optimizations, Concat merges", m_statConcatMerge);
+        V3Stats::addStatSum("Optimizations, Const function calls evaluated", m_statConstCallFolds);
         V3Stats::addStatSum("Optimizations, Member access predicate node visits",
                             m_statMemberAccessVisits);
     }

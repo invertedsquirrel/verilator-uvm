@@ -14,8 +14,10 @@ test.scenarios('simulator')
 test.compile(verilator_flags2=["--stats"])
 
 if test.vlt_all:
-    test.file_grep(test.stats, r'Optimizations, Lifetime assign deletions\s+(\d+)', 5)
-    test.file_grep(test.stats, r'Optimizations, Lifetime constant prop\s+(\d+)', 5)
+    # f(123) is evaluated at compile time, so its CResets need no lifetime deletions
+    test.file_grep(test.stats, r'Optimizations, Lifetime assign deletions\s+(\d+)', 4)
+    test.file_grep(test.stats, r'Optimizations, Lifetime constant prop\s+(\d+)', 3)
+    test.file_grep(test.stats, r'Optimizations, Const function calls evaluated\s+(\d+)', 1)
     test.file_grep(test.stats, r'Optimizations, Lifetime postassign deletions\s+(\d+)', 1)
 
 test.execute()
