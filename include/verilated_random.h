@@ -363,6 +363,8 @@ class VlRandomizer VL_NOT_FINAL {
     using Witness = std::map<std::string, std::map<int, std::string>>;  // One sampled solution
 
     // Sample one random solution. False if a sample couldn't be produced
+    bool ug2Declines() const;
+    int totalBits() const;
     bool unigen2(VlRNG& rngr, VlSolverSession& sess, const std::vector<std::string>& uniqueExprs);
     // Find out how finely to cut the solution space, and what cell size to accept
     bool estimateParameters(VlSolverSession& sess, VlRNG& rngr);
