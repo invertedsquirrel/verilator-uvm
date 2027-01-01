@@ -19,9 +19,9 @@ module t;
       option.per_instance = 1;  // unsupported for cross; triggers COVERIGN
     }
     cross_implicit: cross cp_a, var_x;
+    cross_cross: cross cross_ab, var_x;  // Non-standard
     // Non-standard hierarchical/dotted cross item: can only be a data reference
-    // (implicit coverpoint), never a coverpoint.  Accepted with a NONSTD warning;
-    // implicit coverpoints are unsupported so the cross is dropped (COVERIGN).
+    // (implicit coverpoint), never a coverpoint.  Accepted with a NONSTD warning.
     cross_hier: cross cp_a, s_cfg.m_p{
       bins b0 = cross_hier with (cp_a == 0);
     }

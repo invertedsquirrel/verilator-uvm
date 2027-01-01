@@ -1153,13 +1153,15 @@ public:
     }
     // Constructor for transition bins
     AstCoverBin(FileLine* fl, const string& name, AstCoverTransSet* transp,
-                VCoverBinsType type = VCoverBinsType::BINS_TRANSITION, bool isArrayBin = false)
+                VCoverBinsType type = VCoverBinsType::BINS_TRANSITION, bool isArrayBin = false,
+                AstNodeExpr* iffp = nullptr)
         : ASTGEN_SUPER_CoverBin(fl)
         , m_name{name}
         , m_binsType{type}
         , m_isArray{isArrayBin} {
         UASSERT(transp, "AstCoverBin transition constructor requires non-null transp");
         addTransp(transp);
+        this->iffp(iffp);
     }
     ASTGEN_MEMBERS_AstCoverBin;
     void dump(std::ostream& str) const override;
@@ -1379,8 +1381,7 @@ class AstCoverpointRef final : public AstNode {
     // @astgen op1 := exprp : Optional[AstNodeExpr]  // Non-standard: hierarchical/dotted
     //                                               // reference (implicit coverpoint), e.g.
     //                                               // 'cross a.b'; nullptr for a plain coverpoint
-    //                                               // name.  An AstDot at parse time, resolved
-    //                                               // by the time V3Covergroup runs.
+    //                                               // name.  Null after V3LinkParse.
     const string m_name;  // coverpoint name; empty when exprp() carries a hierarchical reference
 
 public:
