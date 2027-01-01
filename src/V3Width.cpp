@@ -9774,6 +9774,8 @@ class WidthVisitor final : public VNVisitor {
             nodep->dtypeSetDouble();
             // Self-determined operand (TODO check if numeric type)
             userIterateAndNext(nodep->lhsp(), WidthVP{SELF, BOTH}.p());
+            // $itor of a real converts to integer first, as for any integer argument
+            checkCvtUS(nodep->lhsp(), false);
             if (nodep->lhsp()->isSigned()) {
                 nodep->replaceWith(
                     new AstISToRD{nodep->fileline(), nodep->lhsp()->unlinkFrBack()});
