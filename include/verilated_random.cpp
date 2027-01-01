@@ -757,9 +757,9 @@ void VlRandomVar::emitElement(std::ostream& s, int /*j*/) const { s << ' ' << m_
 // Serialize the current runtime value as an SMT-LIB binary literal. Used by
 // randomize(null) to pin a var via `(assert (= var #b...))`. Binary (#b)
 // rather than hex (#x) sidesteps SMT-LIB's hex-width-multiple-of-4 rule.
-void VlRandomVar::emitConcreteValue(std::ostream& s) const {
+void VlRandomVar::emitConcreteValue(std::ostream& s, int j) const {
     const int w = width();
-    const void* const dp = datap(0);
+    const void* const dp = datap(j);
     s << "#b";
     for (int i = w - 1; i >= 0; --i) {
         int bit = 0;
@@ -936,6 +936,7 @@ void VlRandomizer::emitRandcExclusions(std::ostream& os) const {
 }
 
 void VlRandomizer::recordRandcValues() {
+    if (m_funcPhases.solvingArgs) return;  // The last solve records them
     for (const auto& name : m_randcVarNames) {
         const auto varIt = m_vars.find(name);
         if (varIt == m_vars.end()) continue;
@@ -945,10 +946,21 @@ void VlRandomizer::recordRandcValues() {
     }
 }
 
+// True if rand_mode is off for element j of an array with a rand_mode for each element
+bool VlRandomizer::isFrozenElem(const std::string& name, const VlRandomVar& var, int j) const {
+    const VlQueue<CData>* const modep = randmodep(name);
+    return modep && !modep->at(var.randModeElemIdx(j));
+}
+
 bool VlRandomizer::isFrozenVar(const std::string& name, const VlRandomVar& var) const {
-    if (!var.randModeIdxNone()) {
-        const VlQueue<CData>* const modep
-            = m_staticVars.count(name) ? m_static_randmodep : m_randmodep;
+    if (var.randModePerElem()) {
+        var.setArrayInfo(std::make_shared<const ArrayInfoMap>(m_arr_vars));
+        const int elements = var.elements();
+        for (int j = 0; j < elements; ++j) {
+            if (isFrozenElem(name, var, j)) return true;
+        }
+    } else if (!var.randModeIdxNone()) {
+        const VlQueue<CData>* const modep = randmodep(name);
         // modep is never null in practice, the fallthrough matches the return below
         if (VL_UNCOVERABLE(!modep)) return m_disabledVars.count(name) != 0;
         if (!modep->at(var.randModeIdx())) return true;
@@ -970,7 +982,101 @@ bool VlRandomizer::hasFrozenVar() const {
 
 bool VlRandomizer::next_check_only(VlRNGReseeds& rngr) { return nextRandomize(rngr, true); }
 
-bool VlRandomizer::next(VlRNGReseeds& rngr) { return nextRandomize(rngr, false); }
+bool VlRandomizer::next(VlRNGReseeds& rngr) {
+    const bool result = !m_funcPhases.failed && nextRandomize(rngr, false);
+    end_func_phases();
+    return result;
+}
+
+int VlRandomizer::FuncPhases::level(const Names& args) const {
+    int result = 0;
+    for (const std::string& name : args) {
+        const auto it = levels.find(name);
+        if (it != levels.end()) result = std::max(result, it->second);
+    }
+    return result + 1;
+}
+
+bool VlRandomizer::func_constraint(std::initializer_list<const char*> args,
+                                   std::initializer_list<const char*> vars) {
+    if (!m_funcPhases.active) return true;
+    FuncPhases::Names argNames{args.begin(), args.end()};
+    FuncPhases::Names varNames;
+    for (const char* const namep : vars) {
+        if (std::find(argNames.begin(), argNames.end(), namep) == argNames.end()) {
+            varNames.emplace_back(namep);
+        }
+    }
+    const bool ready
+        = m_funcPhases.phase != 0 && m_funcPhases.level(argNames) <= m_funcPhases.phase;
+    m_funcPhases.deps.emplace_back(std::move(argNames), std::move(varNames));
+    return ready;
+}
+
+bool VlRandomizer::solve_func_args(VlRNGReseeds& rngr) {
+    FuncPhases& phases = m_funcPhases;
+    if (!phases.active || phases.failed) return false;
+    const std::vector<std::pair<FuncPhases::Names, FuncPhases::Names>> deps
+        = std::move(phases.deps);
+    phases.deps.clear();
+    // A variable constrained by a function is solved after the arguments of that function.
+    // Limiting the iterations ends circular dependencies, which can't be ordered
+    phases.levels.clear();
+    for (size_t i = 0; i < deps.size(); ++i) {
+        bool changed = false;
+        for (const auto& dep : deps) {
+            const int level = phases.level(dep.first);
+            for (const std::string& name : dep.second) {
+                int& varLevelr = phases.levels[name];
+                if (varLevelr >= level) continue;
+                varLevelr = level;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    // Arguments solved earlier keep their values
+    int lastPhase = 0;
+    std::set<std::string> solvedArgs;
+    for (const auto& dep : deps) {
+        lastPhase = std::max(lastPhase, phases.level(dep.first));
+        for (const std::string& name : dep.first) {
+            const auto it = phases.levels.find(name);
+            const int level = it == phases.levels.end() ? 0 : it->second;
+            if (level < phases.phase) solvedArgs.insert(name);
+        }
+    }
+    const auto arrVarsp = std::make_shared<const ArrayInfoMap>(m_arr_vars);
+    for (const std::string& name : solvedArgs) {
+        for (const auto& var : m_vars) {
+            // Either the variable, or a member of it
+            if (var.first.compare(0, name.size(), name) != 0) continue;
+            if (var.first.size() != name.size() && var.first[name.size()] != '.') continue;
+            const bool isArray = var.second->dimension() > 0;
+            if (isArray) var.second->setArrayInfo(arrVarsp);
+            const int elements = isArray ? var.second->elements() : 1;
+            for (int j = 0; j < elements; ++j) {
+                std::ostringstream os;
+                os << "(__Vbv (= ";
+                if (isArray) {
+                    var.second->emitElement(os, j);
+                } else {
+                    os << var.first;
+                }
+                os << ' ';
+                var.second->emitConcreteValue(os, j);
+                os << "))";
+                hard(os.str(), {var.first.c_str()}, "", 0, "argument of function in constraint");
+            }
+        }
+    }
+    if (phases.phase >= lastPhase) return false;
+    phases.solvingArgs = true;
+    phases.failed = !nextRandomize(rngr, false);
+    phases.solvingArgs = false;
+    ++phases.phase;
+    return !phases.failed;
+}
 
 bool VlRandomizer::nextRandomize(VlRNGReseeds& rngr, bool checkOnly) {
     // No rand variables: randomize() still checks the constraints (IEEE 1800-2023 18.11.1)
@@ -985,7 +1091,8 @@ bool VlRandomizer::nextRandomize(VlRNGReseeds& rngr, bool checkOnly) {
 
     // Randc exclusion-based cycling: exclude previously used values per randc var.
     // When solver returns unsat (all values exhausted), clear history for new cycle.
-    if (!m_randcVarNames.empty()) {
+    // Later function phases add constraints on the solved arguments, so don't compare them.
+    if (!m_randcVarNames.empty() && m_funcPhases.phase == 0) {
         const size_t currentHash = hashConstraints(uniqueExprs);
         // Invalidate history if constraints changed (e.g., constraint_mode toggled)
         if (currentHash != m_randcConstraintHash) {
@@ -1065,6 +1172,17 @@ void VlRandomizer::emitDeclares(std::ostream& os, bool pinCurrent) const {
             os << "(assert (= " << var.first << ' ';
             var.second->emitConcreteValue(os);
             os << "))\n";
+        } else if (var.second->randModePerElem()) {
+            // Elements with rand_mode off act as state variables, in all constraints
+            const int elements = var.second->elements();
+            for (int j = 0; j < elements; ++j) {
+                if (!isFrozenElem(var.first, *var.second, j)) continue;
+                os << "(assert (=";
+                var.second->emitElement(os, j);
+                os << ' ';
+                var.second->emitConcreteValue(os, j);
+                os << "))\n";
+            }
         }
     }
 }
@@ -1692,11 +1810,11 @@ bool VlRandomizer::parseModel(std::istream& is, size_t requested) {
                        "Internal: Unable to parse solver's response: repeated variable");
             return false;
         }
-        if (!varr.randModeIdxNone()) {
+        // With a rand_mode for each element, the disabled ones were asserted to keep their value
+        if (!varr.randModeIdxNone() && !varr.randModePerElem()) {
             // Static rand vars have their rand_mode in a class-package shared queue,
             // not the per-instance one.
-            const VlQueue<CData>* const modep
-                = m_staticVars.count(name) ? m_static_randmodep : m_randmodep;
+            const VlQueue<CData>* const modep = randmodep(name);
             if (modep && !modep->at(varr.randModeIdx())) continue;
         }
         if (m_disabledVars.count(name)) continue;
@@ -1808,6 +1926,7 @@ void VlRandomizer::clearConstraints() {
 
 void VlRandomizer::clearAll() {
     clearConstraints();
+    end_func_phases();
     m_vars.clear();
     m_randcVarNames.clear();
     m_randcUsedValues.clear();

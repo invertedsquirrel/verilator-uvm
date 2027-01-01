@@ -1,0 +1,6 @@
+%Error-UNSUPPORTED: t/t_randomize_rand_mode_array_unsup.v:8:18: Unsupported: 'rand_mode()' on unpacked array element, with array used in global constraint
+                                                              : ... note: In instance 't'
+    8 |   rand bit [7:0] arr[4];
+      |                  ^~~
+                    ... For error description see https://verilator.org/warn/UNSUPPORTED?v=latest
+%Error: Exiting due to
