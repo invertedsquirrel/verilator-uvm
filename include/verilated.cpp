@@ -3243,65 +3243,118 @@ VerilatedContext::Serialized::Serialized() {
     m_timeprecision = picosecond;  // Initial value until overridden by _Vconfigure
 }
 
-bool VerilatedContext::assertOn() const VL_MT_SAFE { return m_s.m_assertOn; }
+bool VerilatedContext::assertOn() const VL_MT_SAFE { return m_s.m_assert.m_on; }
 void VerilatedContext::assertOn(bool flag) VL_MT_SAFE {
     if (m_ns.m_assertCtlsLocked) return;
     // Set all assert and directive types when true, clear otherwise.
-    m_s.m_assertOn = VL_MASK_I(ASSERT_ON_WIDTH) * flag;
+    const uint32_t value = VL_MASK_I(ASSERT_ON_WIDTH) * flag;
+    const VerilatedLockGuard lock{m_mutex};
+    m_s.m_assert.m_on = value;
+    for (AssertSite& site : m_assertSites) site.m_state.m_on = value;
 }
-void VerilatedContext::assertCtl(uint32_t controlType, VerilatedAssertType_t types,
-                                 VerilatedAssertDirectiveType_t directives) VL_MT_SAFE {
+void VerilatedContext::AssertState::copy(const AssertState& other) {
+    m_on = other.m_on.load();
+    m_lock = other.m_lock.load();
+    m_passOnVacuous = other.m_passOnVacuous.load();
+    m_passOnNonvacuous = other.m_passOnNonvacuous.load();
+    m_failOn = other.m_failOn.load();
+    for (size_t i = 0; i < m_kill.size(); ++i) m_kill[i] = other.m_kill[i].load();
+}
+void VerilatedContext::AssertState::control(uint32_t controlType, uint32_t mask) {
     // IEEE 1800-2023 Table 20-5 control_type. Lock freezes the On/Off state of the
     // selected bits until Unlock; On/Off/Kill leave locked bits unchanged.
-    // +verilator+assert+lock freezes everything, including Lock/Unlock itself.
-    if (m_ns.m_assertCtlsLocked) return;
-    const uint32_t mask = assertOnMask(types, directives);
-    const uint32_t lockedMask = mask & ~m_s.m_assertLock;
+    const uint32_t lockedMask = mask & ~m_lock;
     switch (controlType) {
     case 1:  // Lock
-        m_s.m_assertLock |= mask;
+        m_lock |= mask;
         break;
     case 2:  // Unlock
-        m_s.m_assertLock &= ~mask;
+        m_lock &= ~mask;
         break;
     case 3:  // On
-        m_s.m_assertOn |= lockedMask;
+        m_on |= lockedMask;
         break;
     case 4:  // Off
-        m_s.m_assertOn &= ~lockedMask;
+        m_on &= ~lockedMask;
         break;
     case 5: {  // Kill
-        m_s.m_assertOn &= ~lockedMask;
+        m_on &= ~lockedMask;
         for (int slot = 0; slot < static_cast<int>(ASSERT_CONTROL_SLOT_COUNT); ++slot) {
-            if (VL_BITISSET_I(lockedMask, slot)) { m_s.m_assertKill[slot]++; }
+            if (VL_BITISSET_I(lockedMask, slot)) { m_kill[slot]++; }
         }
         break;
     }
     case 6:  // PassOn
-        m_s.m_assertPassOnVacuous |= lockedMask;
-        m_s.m_assertPassOnNonvacuous |= lockedMask;
+        m_passOnVacuous |= lockedMask;
+        m_passOnNonvacuous |= lockedMask;
         break;
     case 7:  // PassOff
-        m_s.m_assertPassOnVacuous &= ~lockedMask;
-        m_s.m_assertPassOnNonvacuous &= ~lockedMask;
+        m_passOnVacuous &= ~lockedMask;
+        m_passOnNonvacuous &= ~lockedMask;
         break;
     case 8:  // FailOn
-        m_s.m_assertFailOn |= lockedMask;
+        m_failOn |= lockedMask;
         break;
     case 9:  // FailOff
-        m_s.m_assertFailOn &= ~lockedMask;
+        m_failOn &= ~lockedMask;
         break;
     case 10:  // NonvacuousOn
-        m_s.m_assertPassOnNonvacuous |= lockedMask;
+        m_passOnNonvacuous |= lockedMask;
         break;
     case 11:  // VacuousOff
-        m_s.m_assertPassOnVacuous &= ~lockedMask;
+        m_passOnVacuous &= ~lockedMask;
         break;
-    default:
-        VL_WARN_MT("", 0, "",
-                   ("Bad $assertcontrol control_type '" + std::to_string(controlType)
-                    + "' (IEEE 1800-2023 Table 20-5)")
-                       .c_str());
+    default: break;  // LCOV_EXCL_LINE  // Checked by caller
+    }
+}
+static bool assertCtlTypeCheck(uint32_t controlType) VL_MT_SAFE {
+    if (VL_LIKELY(controlType >= 1 && controlType <= 11)) return true;
+    VL_WARN_MT("", 0, "",
+               ("Bad $assertcontrol control_type '" + std::to_string(controlType)
+                + "' (IEEE 1800-2023 Table 20-5)")
+                   .c_str());
+    return false;
+}
+void VerilatedContext::assertCtl(uint32_t controlType, VerilatedAssertType_t types,
+                                 VerilatedAssertDirectiveType_t directives) VL_MT_SAFE {
+    // +verilator+assert+lock freezes everything, including Lock/Unlock itself.
+    if (m_ns.m_assertCtlsLocked) return;
+    if (!assertCtlTypeCheck(controlType)) return;
+    const uint32_t mask = assertOnMask(types, directives);
+    const VerilatedLockGuard lock{m_mutex};
+    m_s.m_assert.control(controlType, mask);
+    for (AssertSite& site : m_assertSites) site.m_state.control(controlType, mask);
+}
+uint64_t VerilatedContext::assertSiteNew(const std::string& path) VL_MT_SAFE {
+    const VerilatedLockGuard lock{m_mutex};
+    m_assertSites.emplace_back(path);
+    AssertState& state = m_assertSites.back().m_state;
+    state.copy(m_s.m_assert);
+    return reinterpret_cast<uint64_t>(&state);
+}
+void VerilatedContext::assertCtlScoped(uint32_t controlType, VerilatedAssertType_t types,
+                                       VerilatedAssertDirectiveType_t directives,
+                                       const std::string& caller,
+                                       const std::string& item) VL_MT_SAFE {
+    if (m_ns.m_assertCtlsLocked) return;
+    if (!assertCtlTypeCheck(controlType)) return;
+    const uint32_t mask = assertOnMask(types, directives);
+    const VerilatedLockGuard lock{m_mutex};
+    // Resolve the name in the caller's scope, then upwards (IEEE 1800-2023 23.8)
+    for (std::string scope = caller;;) {
+        const std::string name = scope.empty() ? item : scope + "." + item;
+        bool found = false;
+        for (AssertSite& site : m_assertSites) {
+            const std::string& path = site.m_path;
+            if (path.compare(0, name.size(), name) != 0) continue;
+            if (path.size() != name.size() && path[name.size()] != '.') continue;
+            found = true;
+            site.m_state.control(controlType, mask);
+        }
+        // May not find any, as the scope may have no assertions
+        if (found || scope.empty()) return;
+        const size_t pos = scope.rfind('.');
+        scope.resize(pos == std::string::npos ? 0 : pos);
     }
 }
 void VerilatedContext::calcUnusedSigs(bool flag) VL_MT_SAFE {
@@ -3771,7 +3824,7 @@ void VerilatedContextImp::commandArgVl(const std::string& arg) {
             logOutputToFile(false /* append */);
         } else if (arg == "+verilator+noassert") {
             // Set directly on to avoid conflicts with +verilator+assert+lock
-            m_s.m_assertOn = 0;
+            m_s.m_assert.m_on = 0;
         } else if (commandArgVlUint64(arg, "+verilator+prof+exec+start+", u64)) {
             profExecStart(u64);
         } else if (commandArgVlUint64(arg, "+verilator+prof+exec+window+", u64, 1)) {

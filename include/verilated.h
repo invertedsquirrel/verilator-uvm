@@ -544,6 +544,34 @@ private:
     // No termination request has stamped m_finishPendingTime yet
     static constexpr uint64_t TIME_UNSET = ~0ULL;
 
+    // State of assertion control (IEEE 1800-2023 20.11), for all or for a single assertion
+    struct AssertState final {
+        // Enabled assertions, for each VerilatedAssertType we store 3-bits, one for each directive
+        // type. Last bit guards internal directive types.
+        std::atomic<uint32_t> m_on{std::numeric_limits<uint32_t>::max()};
+        std::atomic<uint32_t> m_lock{0};  // Locked assertion bits (Lock/Unlock); same layout as
+                                          // m_on. While a bit is locked, On/Off/Kill leave it
+                                          // unchanged.
+        // Enabled vacuous pass actions
+        std::atomic<uint32_t> m_passOnVacuous{std::numeric_limits<uint32_t>::max()};
+        // Enabled nonvacuous pass actions
+        std::atomic<uint32_t> m_passOnNonvacuous{std::numeric_limits<uint32_t>::max()};
+        // Enabled fail actions
+        std::atomic<uint32_t> m_failOn{std::numeric_limits<uint32_t>::max()};
+        std::array<std::atomic<uint32_t>, ASSERT_CONTROL_SLOT_COUNT> m_kill{};
+
+        void copy(const AssertState& other);
+        // Apply a control_type from IEEE 1800-2023 Table 20-5
+        void control(uint32_t controlType, uint32_t mask);
+    };
+    // An assertion with its own state, so a scoped assertion control can select it
+    struct AssertSite final {
+        const std::string m_path;  // Hierarchical name
+        AssertState m_state;  // Assertion control of this assertion
+        explicit AssertSite(const std::string& path)
+            : m_path{path} {}
+    };
+
 protected:
     // MEMBERS
     // Slow path variables
@@ -553,19 +581,7 @@ protected:
         // No std::strings or pointers or will serialize badly!
         // Fast path
         uint64_t m_time = 0;  // Current $time (unscaled), 0=at zero, or legacy
-        // Enabled assertions, for each VerilatedAssertType we store 3-bits, one for each directive
-        // type. Last bit guards internal directive types.
-        std::atomic<uint32_t> m_assertOn{std::numeric_limits<uint32_t>::max()};
-        std::atomic<uint32_t> m_assertLock{0};  // Locked assertion bits (IEEE 1800-2023 20.11
-                                                // Lock/Unlock); same layout as m_assertOn. While
-                                                // a bit is locked, On/Off/Kill leave it unchanged.
-        // Enabled vacuous pass actions
-        std::atomic<uint32_t> m_assertPassOnVacuous{std::numeric_limits<uint32_t>::max()};
-        // Enabled nonvacuous pass actions
-        std::atomic<uint32_t> m_assertPassOnNonvacuous{std::numeric_limits<uint32_t>::max()};
-        // Enabled fail actions
-        std::atomic<uint32_t> m_assertFailOn{std::numeric_limits<uint32_t>::max()};
-        std::array<std::atomic<uint32_t>, ASSERT_CONTROL_SLOT_COUNT> m_assertKill{};
+        AssertState m_assert;  // Assertion control, for assertions without their own state
         bool m_calcUnusedSigs = false;  // Waves file on, need all signals calculated
         bool m_fatalOnError = true;  // Fatal on $stop/non-fatal error
         bool m_fatalOnVpiError = true;  // Fatal on vpi error/unsupported
@@ -587,6 +603,8 @@ protected:
         Serialized();
         ~Serialized() = default;
     } m_s;
+
+    std::deque<AssertSite> m_assertSites VL_GUARDED_BY(m_mutex);  // Deque, as has pointers to it
 
     mutable VerilatedMutex m_timeDumpMutex;  // Protect misc slow strings
     std::string m_timeFormatSuffix VL_GUARDED_BY(m_timeDumpMutex);  // $timeformat printf format
@@ -879,7 +897,16 @@ public:
 
     // Internal: assertCtlGet() for generated code, with constant type and directive
     template <VerilatedAssertType_t T_Type, VerilatedAssertDirectiveType_t T_Directive>
-    VL_ATTR_ALWINLINE uint32_t assertCtlGet(VerilatedAssertCtlQuery query) const VL_MT_SAFE;
+    VL_ATTR_ALWINLINE uint32_t assertCtlGet(VerilatedAssertCtlQuery query,
+                                            uint64_t site = 0) const VL_MT_SAFE;
+    // Internal: Create the state of an assertion that scoped assertion controls can select.
+    // Returns a handle for assertCtlGet().
+    uint64_t assertSiteNew(const std::string& path) VL_MT_SAFE;
+    // Internal: Apply assertion control to the assertions in or below the scope or assertion
+    // 'item', as named in scope 'caller'
+    void assertCtlScoped(uint32_t controlType, VerilatedAssertType_t types,
+                         VerilatedAssertDirectiveType_t directives, const std::string& caller,
+                         const std::string& item) VL_MT_SAFE;
 
     // Internal: access to implementation class
     VerilatedContextImp* impp() VL_MT_SAFE { return reinterpret_cast<VerilatedContextImp*>(this); }
@@ -1452,23 +1479,25 @@ VerilatedContext::assertOnMask(VerilatedAssertType_t types,
     return mask;
 }
 template <VerilatedAssertType_t T_Type, VerilatedAssertDirectiveType_t T_Directive>
-uint32_t VerilatedContext::assertCtlGet(VerilatedAssertCtlQuery query) const VL_MT_SAFE {
+uint32_t VerilatedContext::assertCtlGet(VerilatedAssertCtlQuery query,
+                                        uint64_t site) const VL_MT_SAFE {
     // A constexpr local forces compile-time evaluation of the mask, which a plain
     // assertOnMask() call does not get from GCC at -Os
     constexpr uint32_t mask = assertOnMask(T_Type, T_Directive);
     if (!mask) return 0;
+    const AssertState& state
+        = VL_UNLIKELY(site) ? *reinterpret_cast<const AssertState*>(site) : m_s.m_assert;
     // Explicit load(): G++ -Os inlines it but not the implicit conversion.
     switch (query) {  // LCOV_EXCL_BR_LINE
-    case VerilatedAssertCtlQuery::ASSERT_CTL_ON: return (m_s.m_assertOn.load() & mask) != 0;
+    case VerilatedAssertCtlQuery::ASSERT_CTL_ON: return (state.m_on.load() & mask) != 0;
     case VerilatedAssertCtlQuery::ASSERT_CTL_KILL:
         assert(mask && (mask & (mask - 1)) == 0);
-        return m_s.m_assertKill[VL_CLOG2_I(mask)].load();
+        return state.m_kill[VL_CLOG2_I(mask)].load();
     case VerilatedAssertCtlQuery::ASSERT_CTL_PASS_ON_VACUOUS:
-        return (m_s.m_assertPassOnVacuous.load() & mask) != 0;
+        return (state.m_passOnVacuous.load() & mask) != 0;
     case VerilatedAssertCtlQuery::ASSERT_CTL_PASS_ON_NONVACUOUS:
-        return (m_s.m_assertPassOnNonvacuous.load() & mask) != 0;
-    case VerilatedAssertCtlQuery::ASSERT_CTL_FAIL_ON:
-        return (m_s.m_assertFailOn.load() & mask) != 0;
+        return (state.m_passOnNonvacuous.load() & mask) != 0;
+    case VerilatedAssertCtlQuery::ASSERT_CTL_FAIL_ON: return (state.m_failOn.load() & mask) != 0;
     default:  // LCOV_EXCL_START
         VL_FATAL_MT("", 0, "", "Internal: Bad assertCtlGet query");
         VL_UNREACHABLE;

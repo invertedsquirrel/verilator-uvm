@@ -588,6 +588,30 @@ bool AstNode::isDisableQueuePushSelfStmt() {
     return false;
 }
 
+// Return hierarchical name of a scope or assertion from the parser, or empty if not supported
+static std::string assertCtlItemName(const AstNode* nodep) {
+    if (const AstConst* const constp = VN_CAST(nodep, Const)) {
+        // Not in IEEE 1800, but other simulators also take the name as a string
+        return constp->num().isFromString() || constp->num().isString() ? constp->num().toString()
+                                                                        : "";
+    }
+    if (const AstParseRef* const refp = VN_CAST(nodep, ParseRef)) {
+        return refp->lhsp() || refp->ftaskrefp() ? "" : refp->prettyName();
+    }
+    if (const AstDot* const dotp = VN_CAST(nodep, Dot)) {
+        if (dotp->colon()) return "";
+        const std::string lhs = assertCtlItemName(dotp->lhsp());
+        const std::string rhs = assertCtlItemName(dotp->rhsp());
+        return lhs.empty() || rhs.empty() ? "" : lhs + "." + rhs;
+    }
+    if (const AstSelBit* const selp = VN_CAST(nodep, SelBit)) {
+        const std::string from = assertCtlItemName(selp->fromp());
+        const AstConst* const bitp = VN_CAST(selp->bitp(), Const);
+        return from.empty() || !bitp ? "" : from + "[" + cvtToStr(bitp->toSInt()) + "]";
+    }
+    return "";
+}
+
 //======================================================================
 // Ast* methods (except AstNode:: tree methods which generally go in V3Ast.cpp)
 // dist-ast-style-sort
@@ -645,18 +669,27 @@ AstAssertCtl::AstAssertCtl(FileLine* fl, AstNodeExpr* controlTypep, AstNodeExpr*
     : ASTGEN_SUPER_AssertCtl(fl)
     , m_ctlType{VAssertCtlType::_TO_BE_EVALUATED}
     , m_assertTypes{VAssertType::INTERNAL}
-    , m_directiveTypes{VAssertDirectiveType::INTERNAL}
-    , m_scoped{itemsp != nullptr} {
+    , m_directiveTypes{VAssertDirectiveType::INTERNAL} {
     this->controlTypep(controlTypep);
     this->assertTypesp(assertTypesp);
     this->directiveTypesp(directiveTypep);
     this->levelp(levelp);
-    // Parser creates this but is unused
+    // Keep only the names, as these may refer to scopes, which are not expressions
+    for (const AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+        const std::string name = assertCtlItemName(itemp);
+        if (name.empty()) {
+            m_itemsUnsup = true;
+        } else {
+            m_items.push_back(name);
+        }
+    }
     if (itemsp) VL_DO_DANGLING(itemsp->deleteTree(), itemsp);
 }
 void AstAssertCtl::dump(std::ostream& str) const {
     Super::dump(str);
     dumpTreeBoolIf(str, "SCOPED", scoped());
+    for (const std::string& item : items()) str << " item=" << item;
+    dumpTreeBoolIf(str, "ITEMSUNSUP", itemsUnsup());
     if (ctlType() != VAssertCtlType::_TO_BE_EVALUATED) {
         str << " [" << ctlType().ascii() << "]";
         str << " [" << assertTypes().ascii() << "]";
@@ -670,6 +703,12 @@ void AstAssertCtl::dumpJson(std::ostream& str) const {
         dumpJsonStr(str, "directiveTypes", directiveTypes().ascii());
     }
     dumpJsonBoolFuncIf(str, scoped);
+    dumpJsonBoolFuncIf(str, itemsUnsup);
+    if (!items().empty()) {
+        std::string names;
+        for (const std::string& item : items()) names += (names.empty() ? "" : ",") + item;
+        dumpJsonStr(str, "items", names);
+    }
     dumpJsonGen(str);
 }
 void AstAssignW::dump(std::ostream& str) const {

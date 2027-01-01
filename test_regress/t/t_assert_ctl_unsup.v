@@ -77,6 +77,8 @@ module t;
     $assertvacuousoff(count);
     $assertvacuousoff(0, t);
     $assertoff(, t);
+    $assertoff(0, count + 1);
+    $assertoff(0, c, 5);
     $assertoff(get_level());
     $asserton(const_level(1));
 

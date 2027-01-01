@@ -1,0 +1,6 @@
+%Error-UNSUPPORTED: t/t_assert_ctl_scope_savable_bad.v:8:11: Unsupported: scoped assertion control with --savable
+                                                           : ... note: In instance 't'
+    8 |   initial $assertoff(0, t);
+      |           ^~~~~~~~~~
+                    ... For error description see https://verilator.org/warn/UNSUPPORTED?v=latest
+%Error: Exiting due to
