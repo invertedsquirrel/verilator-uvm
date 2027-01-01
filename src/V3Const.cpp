@@ -2675,6 +2675,9 @@ class ConstVisitor final : public VNVisitor {
                 AstVar* const temp2p
                     = new AstVar{sel2p->fileline(), VVarType::BLOCKTEMP,
                                  m_concswapNames.get(sel2p), VFlagLogicPacked{}, msb2 - lsb2 + 1};
+                // Static, as read right after written, also in a fork
+                temp1p->lifetime(VLifetime::STATIC_EXPLICIT);
+                temp2p->lifetime(VLifetime::STATIC_EXPLICIT);
                 m_modp->addStmtsp(temp1p);
                 m_modp->addStmtsp(temp2p);
                 AstNodeAssign* const asn1ap = nodep->cloneType(
