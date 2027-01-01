@@ -3001,12 +3001,20 @@ class WidthVisitor final : public VNVisitor {
         UASSERT_OBJ(!nodep->timeunit().isNone(), nodep, "$time import no units");
         const double timePrescale = constp->num().toDouble();
         UASSERT_OBJ(!v3Global.rootp()->timeprecision().isNone(), nodep, "Never set precision?");
-        const double time = timePrescale / nodep->timeunit().multiplier();
+        double time = timePrescale / nodep->timeunit().multiplier();
         const VTimescale prec = v3Global.rootp()->timeprecision();
         const double precTicks = timePrescale / prec.multiplier();
-        if (!V3Number::epsilonEqual(precTicks, std::round(precTicks)))
+        const int precPerUnit = nodep->timeunit().powerOfTen() - prec.powerOfTen();
+        if (!V3Number::epsilonEqual(precTicks, std::round(precTicks))) {
             nodep->v3warn(TIMEPRECTRUNC, "Time literal is not a multiple of time precision '"
                                              << prec.ascii() << "'");
+        } else if (precPerUnit >= 0) {
+            // Negative powers of ten are not exact in floating point, so e.g. 1ns might be
+            // 1000.0000000000001ps. Use the number of precision steps, which is.
+            double divisor = 1;
+            for (int i = 0; i < precPerUnit; ++i) divisor *= 10;
+            time = std::round(precTicks) / divisor;
+        }
         // IEEE claims you should round to time precision here, but most simulators do not
         AstConst* const newp = new AstConst{nodep->fileline(), AstConst::RealDouble{}, time};
         nodep->replaceWith(newp);
